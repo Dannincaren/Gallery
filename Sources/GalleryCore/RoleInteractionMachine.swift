@@ -10,6 +10,7 @@ public struct RoleInteractionMachine {
     public var motion: Motion { active.motion }
     public var motionStartedAt: Double { active.motionStartedAt }
     public var lastActivity: Double { active.lastActivity }
+    public var canEnterIdle: Bool { !buttonDown && active.canEnterIdle }
     public var transitionDeadline: Double? { active.transitionDeadline }
 
     public init(now: Double) { active = InteractionMachine(now: now) }
@@ -33,10 +34,12 @@ public struct RoleInteractionMachine {
 
     public mutating func activity(now: Double) { active.activity(now: now) }
 
-    public mutating func down(now: Double, pressDuration: Double?, enabled: Bool, split: Bool = true, releaseDuration: Double? = nil) {
+    public mutating func down(now: Double, pressDuration: Double?, enabled: Bool, split: Bool = true, releaseDuration: Double? = nil,
+                              loopPress: Bool = false, loopRelease: Bool = false) {
         guard !buttonDown else { return }
         buttonDown = true; gestureRole = role; self.releaseDuration = releaseDuration
-        active.down(now: now, pressDuration: pressDuration, enabled: enabled, split: split, releaseDuration: releaseDuration)
+        active.down(now: now, pressDuration: pressDuration, enabled: enabled, split: split, releaseDuration: releaseDuration,
+                    loopPress: loopPress, loopRelease: loopRelease)
     }
 
     public mutating func up(now: Double, enabled: Bool) {
@@ -44,13 +47,13 @@ public struct RoleInteractionMachine {
         buttonDown = false
         // A mouse-up belongs to the role that accepted the mouse-down, even
         // when the application changes its cursor during a drag or focus change.
+        active.activity(now: now)
         if gestureRole == role {
             active.up(now: now, releaseDuration: releaseDuration, enabled: enabled)
         } else if let owner = gestureRole, var state = inactive[owner] {
             state.up(now: now, releaseDuration: releaseDuration, enabled: enabled)
             inactive[owner] = state
         }
-        active.activity(now: now)
         gestureRole = nil; releaseDuration = nil
     }
 

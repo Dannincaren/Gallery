@@ -5,24 +5,15 @@ build_mode="${1:-release}"
 export CLANG_MODULE_CACHE_PATH="$PWD/.build/ModuleCache"
 export SWIFTPM_MODULECACHE_OVERRIDE="$PWD/.build/ModuleCache"
 build_args=(--disable-sandbox --cache-path .build/cache --config-path .build/config --security-path .build/security -c "$build_mode" --product Gallery)
-if [[ "${GALLERY_UNIVERSAL:-0}" == "1" ]]; then
-    # Separate SwiftPM builds also work with Command Line Tools, where the
-    # multi-arch build driver requires a full Xcode installation.
-    gallery_slices=()
-    for gallery_arch in arm64 x86_64; do
-        gallery_arch_args=("${build_args[@]}" --scratch-path ".build/universal-$gallery_arch" --triple "$gallery_arch-apple-macosx14.0")
-        swift build "${gallery_arch_args[@]}"
-        gallery_arch_dir="$(swift build "${gallery_arch_args[@]}" --show-bin-path)"
-        gallery_slices+=("$gallery_arch_dir/Gallery")
-    done
-    binary_dir="$PWD/.build/universal-product"
-    mkdir -p "$binary_dir"
-    lipo -create "${gallery_slices[@]}" -output "$binary_dir/Gallery"
-else
-    swift build "${build_args[@]}"
-    binary_dir="$(swift build "${build_args[@]}" --show-bin-path)"
-fi
-bash Scripts/build-inno-helper.sh
+gallery_arch="${GALLERY_ARCH:-$(uname -m)}"
+case "$gallery_arch" in
+    arm64|x86_64) ;;
+    *) echo "Unsupported Gallery architecture: $gallery_arch" >&2; exit 1 ;;
+esac
+build_args+=(--scratch-path ".build/product-$gallery_arch" --triple "$gallery_arch-apple-macosx14.0")
+swift build "${build_args[@]}"
+binary_dir="$(swift build "${build_args[@]}" --show-bin-path)"
+GALLERY_ARCH="$gallery_arch" bash Scripts/build-inno-helper.sh
 output_dir="${GALLERY_OUTPUT_DIR:-$PWD/dist}"
 app_dir="$output_dir/Gallery.app"
 mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources" "$app_dir/Contents/Helpers"
@@ -46,7 +37,10 @@ path.write_bytes(plistlib.dumps(info))
 PY
 fi
 cp LICENSE THIRD_PARTY_NOTICES.md "$app_dir/Contents/Resources/"
-cp .build/GalleryInno "$app_dir/Contents/Helpers/GalleryInno"
+cp ".build/inno-$gallery_arch/innoextract" "$app_dir/Contents/Helpers/GalleryInno"
+for binary in "$app_dir/Contents/MacOS/Gallery" "$app_dir/Contents/Helpers/GalleryInno"; do
+    [[ "$(lipo -archs "$binary")" == "$gallery_arch" ]] || { echo "Unexpected architecture: $binary" >&2; exit 1; }
+done
 if [[ "$build_mode" == "release" ]]; then
     # Keep symbols locally for diagnostics; only strip the distributable copies.
     mkdir -p "$output_dir/Symbols"
@@ -68,5 +62,7 @@ else
     codesign --force --sign - "$app_dir"
 fi
 codesign --verify --deep --strict "$app_dir"
-ditto -c -k --sequesterRsrc --keepParent --zlibCompressionLevel 9 "$app_dir" "$output_dir/Gallery-macOS.zip"
+# All bundle resources and signatures live in regular files. Leave host
+# extended attributes and their __MACOSX sidecars out of the archive.
+ditto -c -k --norsrc --keepParent --zlibCompressionLevel 9 "$app_dir" "$output_dir/Gallery-macOS-$gallery_arch.zip"
 printf 'Built: %s\n' "$app_dir"

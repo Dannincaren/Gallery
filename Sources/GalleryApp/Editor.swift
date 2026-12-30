@@ -18,14 +18,21 @@ struct GalleryEditor: View {
     @ObservedObject var preferences: AppPreferences
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.openWindow) private var openWindow
     @State private var playing = true
     @State private var selectedFrame = 0
+    @State private var confirmFrameRestore = false
+    @State private var frameScroll = FrameStripPosition()
     @State private var previewStart = Date()
     @State private var showSettings = false
+    @State private var settingsHeight: CGFloat = 600
     @State private var adjustingSize = false
     @State private var showImport = false
     @State private var showRoleSource = false
+    @State private var showNewRole = false
+    @State private var pendingRole: String?
     @State private var themeToDelete: LibraryTheme?
+    @State private var animationToDelete: GalleryStore.AnimationDeletion?
     @State private var showingTheme = false
     @State private var selectedGalleryThemeID: String?
     @State private var showLoadingProgress = false
@@ -47,7 +54,16 @@ struct GalleryEditor: View {
     var body: some View {
         Group {
             if showingTheme {
-                NavigationSplitView { sidebar } detail: { editorDetail }
+                let groups = store.theme.editorRoleGroups
+                let family = store.theme.roleFamily(store.selectedRole)
+                let selected = groups.first { group in
+                    group.destinations.contains { store.theme.roleFamily($0.id) == family }
+                }
+                NavigationSplitView {
+                    sidebar(groups, selection: selected?.id)
+                } detail: {
+                    editorDetail(selected)
+                }
             } else {
                 ThemeGallery(store: store, runtime: runtime, selection: $selectedGalleryThemeID, open: openTheme, importTheme: { showImport = true }) { folder in
                     themeActions(folder)
@@ -55,6 +71,23 @@ struct GalleryEditor: View {
             }
         }
         .toolbar { themeToolbar }
+        .sheet(isPresented: $store.showingFrameDecision, onDismiss: store.finishFrameDecision) {
+            if let request = store.frameDecision {
+                GalleryPrompt(title: request.leaving ? L("是否保存帧序列的更改？") : L("保存帧序列？"),
+                              message: L("保存后会清空撤回和重做记录。原始帧仍可通过「恢复默认」找回。"),
+                              primary: L("保存"), cancel: request.leaving ? L("继续编辑") : L("取消"),
+                              discard: request.leaving ? L("不保存") : nil, completion: store.chooseFrameAction)
+            }
+        }
+        .sheet(item: $animationToDelete) { target in
+            AnimationDeleteSheet(target: target, appearance: store.theme.appearance) {
+                if store.confirmDeletion(target) {
+                    resetRolePreview()
+                    if target.removesRole { showingThemeControls = true }
+                }
+                animationToDelete = nil
+            }
+        }
         .sheet(item: $themeToDelete) { folder in
             ThemeDeleteSheet(theme: folder, message: deletionMessage(folder)) {
                 deletingThemeID = folder.id; store.deleteTheme(folder.id); themeToDelete = nil
@@ -62,22 +95,35 @@ struct GalleryEditor: View {
         }
         .disabled(store.importing && showingTheme)
         .allowsHitTesting(!store.importing)
-        .sheet(isPresented: $showSettings) { InteractionSettings(store: store, runtime: runtime) }
+        // Leave room for the toolbar and sheet margins so AppKit never needs
+        // to move the parent window to accommodate the scrollable settings.
+        .onGeometryChange(for: CGFloat.self) { min(790, max(440, $0.size.height.rounded(.down) - 88)) } action: {
+            settingsHeight = $0
+        }
+        .sheet(isPresented: $showSettings) {
+            InteractionSettings(store: store, runtime: runtime).frame(width: 590, height: settingsHeight)
+        }
         .sheet(isPresented: $showImport) { ImportThemePanel(store: store) }
         .sheet(item: $store.importReview, onDismiss: { store.cancelImportReview() }) { review in ImportReviewSheet(store: store, review: review) }
         .dropDestination(for: URL.self) { urls, _ in
             guard !store.importing, let url = urls.first else { return false }
             store.importURL(url); return true
         }
-        .alert("Gallery", isPresented: Binding(get: { store.message != nil || runtime.error != nil }, set: { if !$0 { store.message = nil; runtime.error = nil } })) {
-            Button(L("好")) { store.message = nil; runtime.error = nil }
-        } message: { Text(runtime.error ?? store.message ?? "") }
+        .sheet(isPresented: Binding(get: { store.message != nil || runtime.error != nil }, set: { if !$0 { store.message = nil; runtime.error = nil } })) {
+            GalleryPrompt(title: "Gallery", message: runtime.error ?? store.message ?? "", primary: L("好"), cancel: nil) { _ in
+                store.message = nil
+                runtime.error = nil
+            }
+        }
         .onChange(of: store.selectedRole) { _, _ in selectedFrame = 0; previewStart = Date() }
         .onChange(of: store.selectedMotion) { _, _ in selectedFrame = 0; previewStart = Date() }
-        .onAppear { editorActive = NSApp.isActive }
-        .background(EditorVisibilityReader(visible: $editorVisible).frame(width: 0, height: 0))
+        .onAppear {
+            editorActive = NSApp.isActive
+            if store.hasFrameChanges { showingTheme = true; showingThemeControls = false }
+        }
+        .background(EditorVisibilityReader(visible: $editorVisible, onClose: closeEditor, attached: { store.editorWindow = $0 }).frame(width: 0, height: 0))
         .onChange(of: store.selectedThemeID) { _, id in
-            selectedGalleryThemeID = id
+            if editorVisible || openingThemeID == id { selectedGalleryThemeID = id }
             if openingThemeID == id { showingTheme = true; openingThemeID = nil }
             selectedFrame = 0; previewStart = Date()
         }
@@ -117,17 +163,24 @@ struct GalleryEditor: View {
                 .padding(16).allowsHitTesting(false)
             }
         }
-        .sheet(isPresented: $showRoleSource) { RoleSourcePicker(store: store) }
+        .sheet(isPresented: $showRoleSource) { RoleSourcePicker(store: store, didAdd: resetRolePreview) }
+        .sheet(isPresented: $showNewRole, onDismiss: {
+            guard let source = pendingRole else { return }
+            pendingRole = nil
+            mappingWindow.show(for: store, sourceID: source)
+        }) {
+            NewRoleSheet(store: store, themeID: store.selectedThemeID) { pendingRole = $0 }
+        }
         .frame(minWidth: 960, minHeight: 700)
         .background(Color(nsColor: .windowBackgroundColor))
     }
-    private var editorDetail: some View {
+    private func editorDetail(_ selectedThemeRoleGroup: ThemeRoleGroup?) -> some View {
         VStack(spacing: 0) {
             statusBar
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
                     if showingThemeControls {
-                        ThemeOverview(store: store, runtime: runtime, rename: {
+                        ThemeOverview(store: store, runtime: runtime, addRole: { showNewRole = true }, rename: {
                             themeToRename = store.library.first { $0.id == store.selectedThemeID }
                         }, delete: {
                             themeToDelete = store.library.first { $0.id == store.selectedThemeID }
@@ -146,34 +199,33 @@ struct GalleryEditor: View {
                         }
                         if let index = store.roleIndex {
                             roleControls(store.theme.roles[index])
-                            Text(store.theme.roles[index].splitClickAnimation
-                                 ? L("已添加按住动画：按住时持续播放，松开时播放松手动画。")
-                                 : L("未添加按住动画：点击后自动连播按下与松手动画。"))
-                                .font(.caption).foregroundStyle(.secondary)
+                            animationControls(store.theme.roles[index])
                         }
-                        Picker(L("动画状态"), selection: $store.selectedMotion) {
-                            ForEach(Motion.allCases) { Text($0.title).tag($0) }
-                        }.pickerStyle(.segmented)
-                        if store.selectedMotion == .idle, let index = store.roleIndex { idleTiming(store.theme.roles[index]) }
-                        if let index = store.roleIndex { variantControls(store.theme.roles[index]) }
-                        if let clip = store.clip {
+                        if let clip = store.framePreviewClip {
                             clipEditor(clip)
                         } else {
+                            let canCopy = store.roleIndex.map { store.theme.roles[$0].clip(.normal) != nil } ?? false
                             ContentUnavailableView {
                                 Label(L("尚未设置\(store.selectedMotion.title)动画"), systemImage: "film.stack")
                             } description: {
-                                Text(L("可以复制常态开始编辑，或直接导入动画文件。未设置时使用常态光标。"))
+                                if store.selectedMotion == .normal {
+                                    Text(L("常态使用系统原生光标，其他状态的动画仍会播放。"))
+                                } else if canCopy {
+                                    Text(L("可以复制常态开始编辑，或直接导入动画文件。未设置时使用常态光标。"))
+                                } else {
+                                    Text(L("导入动画后即可编辑此状态。"))
+                                }
                             } actions: {
-                                Button(L("从常态复制")) { store.createClip() }
-                                Button(L("导入动画")) { store.importFrames(append: false) }.buttonStyle(.borderedProminent)
+                                if canCopy { Button(L("从常态复制")) { store.createClip() } }
+                                Button(L("导入动画")) { store.importFrames() }.buttonStyle(.borderedProminent)
                             }.frame(minHeight: 360).disabled(store.editingActiveTheme)
                         }
                     }
                 }.padding(28)
             }
             HStack {
-                Circle().fill(store.saveStatus == L("已保存在本机") ? .green : .orange).frame(width: 5, height: 5)
-                Text(store.saveStatus).font(.caption).foregroundStyle(.secondary)
+                Circle().fill(!store.hasFrameChanges && store.saveStatus == L("已保存在本机") ? .green : .orange).frame(width: 5, height: 5)
+                Text(store.hasFrameChanges ? L("帧序列尚未保存") : store.saveStatus).font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Text(L("Gallery \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? L("开发版")) · 基于 Mousecape")).font(.caption).foregroundStyle(.tertiary)
             }.padding(.horizontal, 22).padding(.vertical, 12).background(.bar)
@@ -224,7 +276,9 @@ struct GalleryEditor: View {
                 } else { startSelectedTheme() }
             }
                 .frame(width: 34, height: 30)
-            ToolbarIconButton(title: L("导入主题"), symbol: "plus", tooltip: L("导入主题"), identifier: "import-theme", enabled: !store.importing) { showImport = true }
+            ToolbarIconButton(title: L("导入主题"), symbol: "plus", tooltip: L("导入主题"), identifier: "import-theme", enabled: !store.importing) {
+                store.confirmFrameChanges { showImport = true }
+            }
                 .frame(width: 34, height: 30)
             ToolbarIconButton(title: L("交互与应用设置"), symbol: "slider.horizontal.3", tooltip: L("交互与应用设置"), identifier: "gallery-settings", enabled: !store.importing) { showSettings = true }
                 .frame(width: 34, height: 30)
@@ -273,8 +327,30 @@ struct GalleryEditor: View {
         if store.selectedThemeID == id { showingTheme = true; openingThemeID = nil }
     }
     private func showGallery() {
+        store.confirmFrameChanges {
+            playing = false; showingTheme = false; openingThemeID = nil
+            selectedGalleryThemeID = store.editingActiveTheme ? nil : store.selectedThemeID
+            store.saveIfNeeded()
+        }
+    }
+    // Closing this window ends the browsing session. Minimizing, switching
+    // Spaces and closing a sheet must leave the current selection alone.
+    private func closeEditor() {
+        if store.hasFrameChanges {
+            // SwiftUI owns the window delegate. Reattach the editor before
+            // asking for a decision, and only close after it succeeds.
+            DispatchQueue.main.async {
+                openWindow(id: "editor")
+                DispatchQueue.main.async {
+                    store.confirmFrameChanges { [weak store] in store?.editorWindow?.performClose(nil) }
+                }
+            }
+            return
+        }
+        if store.frameDraft != nil { store.discardFrameChanges() }
         playing = false; showingTheme = false; openingThemeID = nil
-        selectedGalleryThemeID = store.selectedThemeID
+        selectedGalleryThemeID = nil
+        store.cancelThemePreparation()
         store.saveIfNeeded()
     }
     @ViewBuilder private func themeActions(_ folder: LibraryTheme) -> some View {
@@ -285,11 +361,11 @@ struct GalleryEditor: View {
             Button(L("使用此主题")) { store.selectTheme(folder.id, activate: true) }.disabled(!store.canSwitchTheme)
         }
         Divider()
-        Button(L("重命名…")) { themeToRename = folder }.disabled(store.importing)
-        Button(L("导出 Gallery 主题…")) { store.exportTheme(folder.id) }.disabled(store.importing)
-        Button(L("导出常态 Mousecape 主题…")) { store.exportTheme(folder.id, cape: true) }.disabled(store.importing)
+        Button(L("重命名")) { themeToRename = folder }.disabled(store.importing)
+        Button(L("导出 Gallery 主题")) { store.exportTheme(folder.id) }.disabled(store.importing)
+        Button(L("导出常态 Mousecape 主题")) { store.exportTheme(folder.id, cape: true) }.disabled(store.importing)
         Divider()
-        Button(L("删除整个主题…"), role: .destructive) { themeToDelete = folder }.disabled(store.importing)
+        Button(L("删除整个主题"), role: .destructive) { themeToDelete = folder }.disabled(store.importing)
     }
     private func deletionMessage(_ folder: LibraryTheme) -> String {
         var text = L("将删除「\(folder.localizedName)」的全部角色与动画。")
@@ -298,16 +374,14 @@ struct GalleryEditor: View {
         if store.library.count == 1 { text += L("删除后回到内置主题。") }
         return text
     }
-    private var selectedThemeRoleGroup: ThemeRoleGroup? {
-        store.theme.editorRoleGroups.first { group in group.destinations.contains { store.theme.roleFamily($0.id) == store.theme.roleFamily(store.selectedRole) } }
-    }
     private var sidebarText: Color { colorScheme == .dark ? .white : .black }
-    private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 20) {
+    private func sidebar(_ groups: [ThemeRoleGroup], selection: String?) -> some View {
+        let entry = store.library.first { $0.id == store.selectedThemeID }
+        return VStack(alignment: .leading, spacing: 20) {
             SidebarGalleryWordmark().padding(.top, 16).padding(.horizontal, 18)
-            Button { showingThemeControls = true } label: {
+            Button { store.confirmFrameChanges { showingThemeControls = true } } label: {
             HStack(alignment: .center, spacing: 12) {
-                if let data = store.library.first(where: { $0.id == store.selectedThemeID })?.cover, let image = EditorImageCache.image(data) {
+                if let data = entry?.displayCover, let image = EditorImageCache.image(data) {
                     Image(nsImage: image).resizable().interpolation(.none).scaledToFit().frame(width: 36, height: 36)
                 }
                 VStack(alignment: .leading, spacing: 5) {
@@ -319,19 +393,23 @@ struct GalleryEditor: View {
             }.buttonStyle(.plain).padding(.horizontal, 12).help(L("主题总调节")).accessibilityIdentifier("show-theme-overview")
             List {
                 Section {
-                    ForEach(store.theme.editorRoleGroups) { group in roleRow(group) }
+                    ForEach(groups) { group in
+                        roleRow(group, entry: entry, selected: !showingThemeControls && selection == group.id)
+                    }
                 } header: { Text(L("光标角色")).foregroundStyle(sidebarText.opacity(0.65)) }
             }.listStyle(.sidebar)
         }.navigationSplitViewColumnWidth(min: 220, ideal: 246, max: 300)
     }
-    private func roleRow(_ group: ThemeRoleGroup) -> some View {
+    private func roleRow(_ group: ThemeRoleGroup, entry: LibraryTheme?, selected: Bool) -> some View {
         let role = group.destinations.first ?? group.source
-        let summary = store.library.first(where: { $0.id == store.selectedThemeID })?.roles.first(where: { $0.id == role.id })
-        let thumbnail = group.destinations.isEmpty ? group.source.clip(.normal)?.frames.first : summary?.thumbnail
-        let selected = !showingThemeControls && group.destinations.contains { store.theme.roleFamily($0.id) == store.theme.roleFamily(store.selectedRole) }
+        let summary = entry?.roles.first(where: { $0.id == role.id })
+        let thumbnail = group.destinations.isEmpty ? group.source.previewClip?.frames.first : summary?.thumbnail
         return Button {
-            if group.destinations.isEmpty { mappingWindow.show(for: store, sourceID: group.id) }
-            else { showingThemeControls = false; if !selected { store.selectedRole = role.id } }
+            guard !selected else { return }
+            store.confirmFrameChanges {
+                if group.destinations.isEmpty { mappingWindow.show(for: store, sourceID: group.id) }
+                else { showingThemeControls = false; store.selectedRole = role.id }
+            }
         } label: {
             HStack(spacing: 11) {
                 Group {
@@ -351,7 +429,6 @@ struct GalleryEditor: View {
             .help(group.destinations.isEmpty && !store.canEditMapping ? L("请先停用主题，再编辑映射。") : group.source.localizedName)
     }
     private func roleSubtitle(_ role: LibraryRole) -> String {
-        if role.usesNative { return L("系统原有") }
         if role.id.hasPrefix("com.apple.gallery.Imported.") { return L("未分类素材 · 可混用") }
         if CursorCatalog.assetOnly(role.id) { return L("应用自定义 · 可编辑素材") }
         return L("\(role.motionCount) 个动画状态")
@@ -379,21 +456,68 @@ struct GalleryEditor: View {
             if !store.theme.idleEnabled { Text(L("全局待机动画已关闭，可在「交互与应用设置」中开启。")).font(.caption).foregroundStyle(.secondary) }
         }.padding(16).background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
     }
-    private func variantControls(_ role: CursorRole) -> some View {
-        HStack(spacing: 12) {
-            let variants = role.variants[store.selectedMotion.rawValue] ?? []
-            if variants.count > 1 {
-                Picker(L("素材版本"), selection: Binding(get: { role.selectedVariants[store.selectedMotion.rawValue] ?? "" }, set: {
-                    store.selectVariant($0, for: store.selectedMotion); selectedFrame = 0; previewStart = Date()
-                })) {
-                    if role.selectedVariants[store.selectedMotion.rawValue] == nil { Text(L("当前素材")).tag("") }
-                    ForEach(variants) { variant in Text(variant.localizedName).tag(variant.id) }
-                }.frame(maxWidth: 440)
-                if let clip = store.clip { Text(clip.frames.count > 1 ? L("动态 · \(clip.frames.count) 帧") : L("静态 · 单帧")).font(.caption).foregroundStyle(.secondary) }
-            } else { Text(L("素材版本")).font(.callout).foregroundStyle(.secondary) }
-            Spacer(minLength: 0)
-            Button(L("添加其他版本…")) { store.importVariant() }
-        }.disabled(store.editingActiveTheme)
+    private func resetRolePreview() {
+        selectedFrame = 0
+        previewStart = Date()
+    }
+    private func animationControls(_ role: CursorRole) -> some View {
+        let motion = store.selectedMotion
+        let variants = role.variants[motion.rawValue] ?? []
+        let selected = role.currentVariantID(for: motion)
+        let multiple = role.hasMultipleVariants(for: motion)
+        return Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 14) {
+            GridRow {
+                Text(L("动画状态")).font(.body).fixedSize()
+                HStack(spacing: 10) {
+                    Picker(L("动画状态"), selection: Binding(get: { store.selectedMotion }, set: { value in
+                        if value != store.selectedMotion { store.confirmFrameChanges { store.selectedMotion = value } }
+                    })) {
+                        ForEach(Motion.allCases) { Text($0.title).tag($0) }
+                    }.labelsHidden().pickerStyle(.segmented)
+                    Spacer(minLength: 0)
+                }
+            }
+            if motion == .idle { idleTiming(role).gridCellColumns(2) }
+            GridRow {
+                Text(L("素材版本")).font(.body).fixedSize()
+                    .foregroundStyle(multiple ? Color.primary : Color.secondary)
+                HStack(spacing: 12) {
+                    if multiple {
+                        Picker(L("素材版本"), selection: Binding(get: { selected ?? "" }, set: { value in
+                            store.confirmFrameChanges {
+                                if store.selectVariant(value, for: motion) { resetRolePreview() }
+                            }
+                        })) {
+                            if selected == nil { Text(L("当前素材")).tag("") }
+                            ForEach(variants) { variant in Text(variant.localizedName).tag(variant.id) }
+                        }
+                        .labelsHidden().frame(maxWidth: 300, alignment: .leading)
+                    }
+                    Spacer(minLength: 0)
+                    if multiple, role.clip(motion) != nil {
+                        Button(L("删除当前版本"), role: .destructive) {
+                            store.confirmFrameChanges {
+                                guard let current = store.clip else { return }
+                                animationToDelete = store.requestVariantDeletion(frame: displayedFrame(in: current))
+                            }
+                        }
+                        .fixedSize().disabled(store.mappingEditorOpen)
+                        .accessibilityIdentifier("delete-role-variant")
+                    }
+                    Menu(L("添加其他版本")) {
+                        Button(L("从文件添加版本"), systemImage: "doc.badge.plus") {
+                            store.confirmFrameChanges { if store.importVariant() { resetRolePreview() } }
+                        }
+                        Button(L("从其他主题添加版本"), systemImage: "arrow.triangle.2.circlepath") {
+                            store.confirmFrameChanges { showRoleSource = true }
+                        }
+                    }
+                    .menuStyle(.button).menuIndicator(.visible).fixedSize()
+                    .accessibilityIdentifier("add-role-variant")
+                }.disabled(store.editingActiveTheme)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
     private var statusBar: some View {
         HStack(spacing: 9) {
@@ -406,137 +530,225 @@ struct GalleryEditor: View {
             if runtime.hasRecovery && !runtime.enabled { Button(L("恢复上次光标")) { runtime.recover() } }
         }.padding(.horizontal, 24).padding(.vertical, 13).background(.quaternary.opacity(0.35))
     }
+    private func displayedFrame(in clip: CursorClip) -> Int {
+        let step = playing ? Int(max(0, Date().timeIntervalSince(previewStart)) / clip.frameDuration) : selectedFrame
+        return playing && clip.loops(in: store.selectedMotion) ? step % clip.frames.count : min(step, clip.frames.count - 1)
+    }
     @ViewBuilder private func clipEditor(_ clip: CursorClip) -> some View {
+        let looping = clip.loops(in: store.selectedMotion)
         HStack(alignment: .top, spacing: 24) {
             VStack(spacing: 12) {
-                TimelineView(.animation(minimumInterval: max(1.0 / 60, clip.frameDuration), paused: !playing || clip.frames.count < 2 || !editorActive || !editorVisible || store.editingActiveTheme || adjustingSize || showSettings || showImport || store.importReview != nil || showRoleSource || themeToRename != nil || themeToDelete != nil)) { context in
+                TimelineView(.animation(minimumInterval: max(1.0 / 60, clip.frameDuration), paused: !playing || clip.frames.count < 2 || !editorActive || !editorVisible || store.editingActiveTheme || adjustingSize || confirmFrameRestore || store.showingFrameDecision || showSettings || showImport || store.importReview != nil || showRoleSource || animationToDelete != nil || themeToRename != nil || themeToDelete != nil)) { context in
                     let elapsed = max(0, context.date.timeIntervalSince(previewStart))
                     let n = playing ? Int(elapsed / clip.frameDuration) : selectedFrame
-                    let index = playing && !store.selectedMotion.loops ? min(n, clip.frames.count - 1) : n % clip.frames.count
+                    let index = playing && !looping ? min(n, clip.frames.count - 1) : n % clip.frames.count
                     HotspotPreview(clip: clip, frame: max(0, min(index, clip.frames.count - 1)), appearance: store.theme.appearance, editable: !store.editingActiveTheme) { x, y in
                         store.edit { $0.hotX = x; $0.hotY = y }
                     }
-                    .onChange(of: !store.selectedMotion.loops && elapsed >= clip.duration) { _, finished in
+                    .onChange(of: playing && !looping && elapsed >= clip.duration) { _, finished in
                         if finished && playing { selectedFrame = clip.frames.count - 1; playing = false }
                     }
                 }.frame(minWidth: 320, minHeight: 300).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 18))
                 HStack {
-                    Button { playing.toggle(); previewStart = Date() } label: {
+                    Button {
+                        if playing {
+                            selectedFrame = displayedFrame(in: clip)
+                            playing = false
+                        } else {
+                            let start = !looping && selectedFrame >= clip.frames.count - 1 ? 0 : selectedFrame
+                            previewStart = Date().addingTimeInterval(-Double(start) * clip.frameDuration)
+                            playing = true
+                        }
+                    } label: {
                         Label(store.editingActiveTheme ? L("预览已暂停") : (clip.frames.count < 2 ? L("静态预览") : (playing ? L("暂停预览") : L("播放预览"))), systemImage: playing ? "pause.fill" : "play.fill")
                     }.disabled(store.editingActiveTheme || clip.frames.count < 2)
                         .help(store.editingActiveTheme ? L("先暂停此主题，再播放编辑器预览。") : L("播放或暂停预览"))
                     Button { previewStart = Date(); playing = true } label: { Image(systemName: "backward.end.fill") }
                         .help(L("重新播放")).disabled(store.editingActiveTheme || clip.frames.count < 2)
                     Spacer()
-                    Text(L("\(clip.frames.count) 帧 · \(clip.duration, specifier: "%.2f") 秒")).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    if clip.frames.count > 1 {
+                        Text(L("\(clip.frames.count) 帧 · \(clip.duration, specifier: "%.2f") 秒"))
+                            .font(.callout.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+                    }
                 }
-                Text(L("在预览中点击，设置实际点击位置。红色十字为热点。")).font(.caption).foregroundStyle(.secondary)
             }
-            VStack(alignment: .leading, spacing: 16) {
-                Text(L("热点与尺寸")).font(.headline)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text(L("热点与尺寸")).font(.headline)
+                    Spacer()
+                    Button { store.undoGeometry() } label: {
+                        Image(systemName: "arrow.uturn.backward").frame(width: 22, height: 18)
+                    }
+                    .buttonStyle(.borderless).disabled(!store.canUndoGeometry)
+                    .accessibilityLabel(L("撤回")).help(L("撤回热点或尺寸调整"))
+                    .accessibilityIdentifier("undo-geometry")
+                }
                 number(L("热点 X"), value: clip.hotX, range: 0...max(0, clip.width - 0.01)) { v in store.edit { $0.hotX = v } }
                 number(L("热点 Y"), value: clip.hotY, range: 0...max(0, clip.height - 0.01)) { v in store.edit { $0.hotY = v } }
                 number(L("宽度"), value: clip.width, range: 1...128) { v in store.edit { $0.width = v; $0.hotX = min($0.hotX, v - 0.01) } }
                 number(L("高度"), value: clip.height, range: 1...128) { v in store.edit { $0.height = v; $0.hotY = min($0.hotY, v - 0.01) } }
-                Text(L("以上单位均为逻辑点，适配 Retina 屏幕。")).font(.caption).foregroundStyle(.secondary)
-                Divider()
-                Text(L("播放速度")).font(.headline)
-                number(L("每秒帧数"), value: 1 / clip.frameDuration, range: 0.1...240) { v in store.edit { $0.frameDuration = 1 / v } }
-                Text(store.selectedMotion.loops ? L("此状态循环播放。") : L("播放一次后进入下一状态；提前松手会立即播放松手动画。"))
-                    .font(.caption).foregroundStyle(.secondary)
-                if clip.frames.count > 24 {
-                    Label(L("Gallery 保留完整帧；导出 Mousecape 时采样为 24 帧。"), systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
+                if clip.frames.count > 1 {
+                    Divider().padding(.vertical, 4)
+                    number(L("每秒帧数"), value: 1 / clip.frameDuration, range: 0.1...240) { v in store.edit { $0.frameDuration = 1 / v } }
+                    Toggle(L("循环播放"), isOn: Binding(get: { looping }, set: { enabled in
+                        let motion = store.selectedMotion
+                        store.edit { $0.loopOverride = enabled == motion.loops ? nil : enabled }
+                        resetRolePreview()
+                        playing = true
+                    }))
+                    .toggleStyle(.checkbox)
+                    .accessibilityIdentifier("loop-clip")
                 }
-            }.frame(width: 210).disabled(store.editingActiveTheme)
+            }
+            .padding(16).frame(width: 232)
+            .background(.quaternary.opacity(0.20), in: RoundedRectangle(cornerRadius: 14))
+            .disabled(store.editingActiveTheme)
         }
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
+        frameSequence(clip)
+    }
+
+    private struct FrameItem: Identifiable {
+        let id: FrameNumber
+        let index: Int
+    }
+
+    private func frameSequence(_ clip: CursorClip) -> some View {
+        let current = max(0, min(selectedFrame, clip.frames.count - 1))
+        let atLimit = clip.frames.count >= CursorClip.maximumFrames
+        let items = clip.frames.indices.lazy.map { FrameItem(id: clip.frameNumber(at: $0), index: $0) }
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
                 Text(L("帧序列")).font(.headline)
-                Spacer()
-                Button(L("替换动画…")) { store.importFrames(append: false); selectedFrame = 0 }
-                Button(L("追加帧…")) { store.importFrames(append: true) }
-                if store.selectedMotion != .normal { Button(L("移除此状态"), role: .destructive) { store.removeClip() } }
-            }.disabled(store.editingActiveTheme)
-            ScrollView(.horizontal) {
-                LazyHStack(spacing: 9) {
-                    ForEach(Array(clip.frames.enumerated()), id: \.offset) { index, data in
-                        Button { selectedFrame = index; playing = false } label: {
-                            VStack(spacing: 5) {
-                                if let image = EditorImageCache.image(data) { Image(nsImage: image).resizable().interpolation(store.theme.appearance.effectiveSmoothEdges ? .high : .none).scaledToFit().frame(width: 44, height: 44) }
-                                Text(String(format: "%02d", index + 1)).font(.caption2.monospacedDigit())
-                            }.padding(8).background(selectedFrame == index ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(selectedFrame == index ? Color.accentColor : .clear))
-                        }.buttonStyle(.plain).contextMenu {
-                            Button(L("复制当前帧")) { selectedFrame = index; duplicateFrame(index) }.disabled(store.editingActiveTheme)
-                            Button(L("设为主题封面")) { selectedFrame = index; playing = false; store.setThemeCover(at: index) }
-                        }
+                if atLimit {
+                    Text(L("已达 \(CursorClip.maximumFrames) 帧上限")).font(.caption).foregroundStyle(.secondary).fixedSize()
+                }
+                Spacer(minLength: 0)
+                HStack(spacing: 8) {
+                    Button { performFrameEdit(.undo, at: current) } label: {
+                        Image(systemName: "arrow.uturn.backward").frame(width: 22, height: 18)
+                    }.buttonStyle(.borderless)
+                    .help(L("后退一步")).accessibilityLabel(L("后退一步"))
+                    .disabled(store.frameDraft?.canUndo != true)
+                    Button { performFrameEdit(.redo, at: current) } label: {
+                        Image(systemName: "arrow.uturn.forward").frame(width: 22, height: 18)
+                    }.buttonStyle(.borderless)
+                    .help(L("前进一步")).accessibilityLabel(L("前进一步"))
+                    .disabled(store.frameDraft?.canRedo != true)
+                    Button(L("恢复默认")) { confirmFrameRestore = true }
+                        .help(L("恢复此版本的原始帧序列")).disabled(!store.canRestoreFrames)
+                }.controlSize(.regular).disabled(!store.canEditFrames)
+                .sheet(isPresented: $confirmFrameRestore) {
+                    GalleryPrompt(title: L("恢复默认帧序列？"),
+                                  message: L("将恢复此版本的原始帧和编号。此操作可以撤回，保存后生效。"),
+                                  primary: L("恢复")) { choice in
+                        confirmFrameRestore = false
+                        if choice == .confirm { performFrameEdit(.restore, at: current) }
                     }
-                }.padding(.vertical, 2)
+                }
+                Divider().frame(height: 14)
+                Text(L("当前帧 \(current + 1) / \(clip.frames.count)"))
+                    .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            VStack(spacing: 0) {
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal) {
+                        LazyHStack(spacing: 9) {
+                            ForEach(items) { item in
+                                let index = item.index
+                                let data = clip.frames[index]
+                                Button { selectedFrame = index; playing = false } label: {
+                                    VStack(spacing: 5) {
+                                        if let image = EditorImageCache.image(data) { Image(nsImage: image).resizable().interpolation(store.theme.appearance.effectiveSmoothEdges ? .high : .none).scaledToFit().frame(width: 44, height: 44) }
+                                        Text(item.id.label)
+                                            .font(.caption2.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.75)
+                                            .frame(minWidth: 44)
+                                    }.padding(8).background(selectedFrame == index ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(selectedFrame == index ? Color.accentColor : .clear, lineWidth: 1))
+                                }.buttonStyle(.plain).contextMenu {
+                                    Button(L("复制当前帧")) { performFrameEdit(.duplicate, at: index) }
+                                        .disabled(!store.canEditFrames || atLimit)
+                                    Button(L("设为主题封面")) { selectedFrame = index; playing = false; store.setThemeCover(at: index) }
+                                }
+                                .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                            }
+                        }
+                        .animation(reduceMotion || store.frameDraft == nil ? nil : .easeInOut(duration: 0.17),
+                                   value: store.frameDraft?.animatedRevision ?? 0)
+                        .padding(3)
+                        .background(FrameStripProbe(position: frameScroll).frame(width: 0, height: 0))
+                    }
+                    .scrollIndicators(.never, axes: .horizontal)
+                    .frame(height: 90)
+                    .onChange(of: current) { _, value in
+                        if items.indices.contains(value) { proxy.scrollTo(items[value].id) }
+                    }
+                }
+                FrameStripScroller(position: frameScroll)
             }
             HStack {
-                Button { moveFrame(-1) } label: { Label(L("前移"), systemImage: "arrow.left") }.disabled(selectedFrame <= 0)
-                Button { moveFrame(1) } label: { Label(L("后移"), systemImage: "arrow.right") }.disabled(selectedFrame >= clip.frames.count - 1)
-                Button { duplicateFrame(selectedFrame) } label: { Label(L("复制当前帧"), systemImage: "doc.on.doc") }
-                    .disabled(clip.frames.count >= 240)
+                Button { performFrameEdit(.move(-1), at: current) } label: { Label(L("前移"), systemImage: "arrow.left") }.disabled(selectedFrame <= 0)
+                Button { performFrameEdit(.move(1), at: current) } label: { Label(L("后移"), systemImage: "arrow.right") }.disabled(selectedFrame >= clip.frames.count - 1)
+                Button { performFrameEdit(.duplicate, at: current) } label: { Label(L("复制当前帧"), systemImage: "doc.on.doc") }
+                    .disabled(atLimit)
                 Button(L("删除当前帧"), role: .destructive) {
-                    store.edit { $0.frames.remove(at: min(selectedFrame, $0.frames.count - 1)) }
-                    selectedFrame = max(0, min(selectedFrame, clip.frames.count - 2))
+                    performFrameEdit(.remove, at: current)
                 }.disabled(clip.frames.count <= 1)
                 Spacer()
-                Text(L("支持 PNG 序列、GIF、Windows CUR / ANI")).font(.caption).foregroundStyle(.secondary)
-            }.disabled(store.editingActiveTheme)
+                Button {
+                    if let next = store.importFrames(appendingAt: current) { selectedFrame = next; playing = false }
+                } label: { Label(L("追加帧"), systemImage: "plus") }
+                    .disabled(atLimit)
+                    .help(L("支持 PNG 序列、GIF、Windows CUR / ANI"))
+            }.disabled(!store.canEditFrames)
             HStack {
-                let current = max(0, min(selectedFrame, clip.frames.count - 1))
                 Button {
                     playing = false; store.setThemeCover(at: current)
                 } label: {
                     Label(store.theme.coverFrame == clip.frames[current] ? L("已设为主题封面") : L("设为主题封面"), systemImage: "photo")
                 }.disabled(store.importing || store.theme.coverFrame == clip.frames[current])
-                if store.theme.coverFrame != nil { Button(L("恢复默认封面")) { store.resetThemeCover() }.disabled(store.importing) }
+                Button(L("移除此状态"), role: .destructive) {
+                    animationToDelete = store.requestStateRemoval(frame: displayedFrame(in: clip))
+                }.disabled(!store.canEditFrames)
                 Spacer()
-                Text(L("当前帧 \(current + 1) / \(clip.frames.count)")).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            }
+                if store.hasFrameChanges {
+                    Button {
+                        store.confirmFrameChanges(leaving: false)
+                    } label: { Text(L("保存")) }
+                    .buttonStyle(GalleryActionStyle())
+                    .disabled(!store.canEditFrames).accessibilityIdentifier("save-frame-sequence")
+                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .trailing)))
+                }
+            }.frame(minHeight: 26)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: store.hasFrameChanges)
         }.padding(18).background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 14))
     }
-    private func duplicateFrame(_ index: Int) {
-        if let inserted = store.duplicateFrame(at: index) { selectedFrame = inserted; playing = false }
+    private func performFrameEdit(_ action: FrameSequenceDraft.Action, at index: Int) {
+        if let next = store.editFrames(action, at: index) {
+            selectedFrame = next
+            playing = false
+        }
     }
     private func roleControls(_ role: CursorRole) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 16) {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 12) {
-                        NumericSlider(title: L("此角色大小"), value: Binding(get: { store.theme.roles.first { $0.id == role.id }?.scale ?? role.scale }, set: { store.setRoleScale($0, for: role.id) }),
-                                      range: store.roleScaleLimits(role.id).percentages, unit: "%", multiplier: 100, showsLimits: true, onTrackingChanged: { adjustingSize = $0 }).disabled(role.usesNative).id(store.selectedThemeID + role.id + ":size")
-                        Button(L("还原")) { store.setRoleScale(1, for: role.id) }.disabled(role.usesNative)
-                    }
-                    Text(L("叠加主题整体大小；右侧按实际大小静态预览。")).font(.caption).foregroundStyle(.secondary)
-                    if store.roleScaleLimits(role.id).conflicting {
-                        Text(L("部分素材的尺寸范围不兼容，请先单独调整角色或素材尺寸。"))
-                            .font(.caption).foregroundStyle(.red)
-                    }
-                }
-                RoleSizePreview(clip: role.clip(.normal), scale: store.theme.pointerScale * role.scale, appearance: store.theme.appearance)
+            SizeAdjustment(title: L("此角色大小"),
+                value: Binding(get: { store.theme.roles.first { $0.id == role.id }?.scale ?? role.scale },
+                               set: { store.setRoleScale($0, for: role.id) }),
+                limits: store.roleScaleLimits(role.id), clip: role.previewClip, baseScale: store.theme.pointerScale,
+                appearance: store.theme.appearance, onTrackingChanged: { adjustingSize = $0 })
+                .id(store.selectedThemeID + role.id + ":size")
+                .disabled(!store.canEditSize)
+                .padding(.horizontal, 18).padding(.vertical, 14)
+                .background(.quaternary.opacity(0.2), in: RoundedRectangle(cornerRadius: 16))
+                .help(L("预览按主题与角色的叠加比例显示实际大小。"))
+            if let name = role.sourceThemeName {
+                Text(L("素材来自：\(name)")).font(.caption).foregroundStyle(.secondary)
             }
-            HStack {
-                Toggle(L("使用系统原有光标"), isOn: Binding(get: { role.usesNative }, set: { store.setUsesNative($0) }))
-                Spacer()
-                if let name = role.sourceThemeName { Text(L("素材来自：\(name)")).font(.caption).foregroundStyle(.secondary) }
-                Button(L("从其他主题选取…")) { showRoleSource = true }
-            }.disabled(store.editingActiveTheme)
-            if store.editingActiveTheme { Text(L("暂停此主题后可更换角色来源；大小可以直接调节。")).font(.caption).foregroundStyle(.secondary) }
-        }
-    }
-    private func moveFrame(_ offset: Int) {
-        store.edit {
-            let old = min(selectedFrame, $0.frames.count - 1), new = old + offset
-            guard $0.frames.indices.contains(new) else { return }
-            $0.frames.swapAt(old, new); selectedFrame = new
+            if store.editingActiveTheme { Text(L("暂停此主题后可调整角色大小或添加素材版本。")).font(.caption).foregroundStyle(.secondary) }
         }
     }
     private func number(_ title: String, value: Double, range: ClosedRange<Double>, set: @escaping (Double) -> Void) -> some View {
         HStack {
-            Text(title).foregroundStyle(.secondary)
+            Text(title).font(.callout)
             Spacer()
             TextField(title, value: Binding(get: { value }, set: { if $0.isFinite { set(min(range.upperBound, max(range.lowerBound, $0))) } }), format: .number.precision(.fractionLength(0...2)))
                 .multilineTextAlignment(.trailing).textFieldStyle(.roundedBorder).frame(width: 75)
@@ -569,12 +781,12 @@ struct ImportThemePanel: View {
             Text(L("仅提取光标素材，不运行 Windows 程序。多套素材可在下一步选择。"))
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
-                Button(L("载入内置主题")) { dismiss(); store.resetDemo() }
+                Button(L("载入内置主题")) { dismiss(); store.resetDemo() }.buttonStyle(PromptButtonStyle())
                 Spacer()
-                Button(L("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(L("选择文件或文件夹…")) {
+                Button(L("取消")) { dismiss() }.buttonStyle(PromptButtonStyle()).keyboardShortcut(.cancelAction)
+                Button(L("选择文件或文件夹")) {
                     dismiss(); DispatchQueue.main.async { store.openTheme() }
-                }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                }.buttonStyle(PromptButtonStyle(tint: .blue)).keyboardShortcut(.defaultAction)
             }
         }.padding(28).frame(width: 540)
         .sheet(isPresented: $showGuide, onDismiss: { hasSeenImportGuide = true }) { ImportGuideSheet() }
@@ -634,7 +846,7 @@ struct ImportGuideSheet: View {
                     Text(L("以后可通过导入标题旁的 ⓘ 再次查看。"))
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
-                    Button(L("知道了")) { dismiss() }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+                    Button(L("知道了")) { dismiss() }.buttonStyle(PromptButtonStyle(tint: .blue)).keyboardShortcut(.defaultAction)
                 }
             }.padding(28)
         }.frame(width: 780, height: 720)
@@ -659,6 +871,49 @@ struct ImportGuideSheet: View {
     }
 }
 
+private struct AnimationDeleteSheet: View {
+    let target: GalleryStore.AnimationDeletion
+    let appearance: CursorAppearance
+    let confirm: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    private var message: String {
+        if target.removesRole {
+            return L("这是该角色最后一个有素材的状态。移除后将删除此角色及其全部配对，未保存的帧修改也会丢失。此操作无法撤销。")
+        }
+        if !target.wholeState { return L("将切换到剩余版本。其他版本和动画状态会保留，此操作无法撤销。") }
+        if target.motion == .normal {
+            return L("移除常态的所有版本和未保存的修改后，将使用系统原生光标。其他动画会保留，此操作无法撤销。")
+        }
+        return L("将移除此状态的所有版本和未保存的帧修改。其他状态不受影响。此操作无法撤销。")
+    }
+    var body: some View {
+        let title = target.removesRole ? L("删除此角色？") : (target.wholeState ? L("移除此状态？") : L("删除当前版本？"))
+        let action = target.removesRole ? L("删除角色") : (target.wholeState ? L("移除此状态") : L("删除当前版本"))
+        let detail = target.role.localizedName + " · " + target.motion.title + (target.wholeState ? "" : " · " + target.name)
+        GalleryPrompt(title: title, message: message, primary: action, destructive: true,
+                      preview: target.preview, smooth: appearance.effectiveSmoothEdges,
+                      detail: detail, confirmID: "confirm-delete-variant") { choice in
+            if choice == .confirm { confirm() } else { dismiss() }
+        }
+    }
+}
+
+private struct PreviewCheckerboard: View, Equatable {
+    var body: some View {
+        Canvas { context, size in
+            let step: CGFloat = 16
+            var squares = Path()
+            for y in stride(from: CGFloat.zero, to: size.height, by: step) {
+                let start = Int(y / step).isMultiple(of: 2) ? 0 : step
+                for x in stride(from: start, to: size.width, by: 2 * step) {
+                    squares.addRect(CGRect(x: x, y: y, width: step, height: step))
+                }
+            }
+            context.fill(squares, with: .color(.secondary.opacity(0.06)))
+        }.clipShape(RoundedRectangle(cornerRadius: 18))
+    }
+}
+
 private struct HotspotPreview: View {
     let clip: CursorClip
     let frame: Int
@@ -671,14 +926,7 @@ private struct HotspotPreview: View {
             let width = clip.width * scale, height = clip.height * scale
             let origin = CGPoint(x: (geometry.size.width - width) / 2, y: (geometry.size.height - height) / 2)
             ZStack(alignment: .topLeading) {
-                Canvas { context, size in
-                    let step = 16.0
-                    for x in stride(from: 0.0, to: size.width, by: step) {
-                        for y in stride(from: 0.0, to: size.height, by: step) where (Int(x / step) + Int(y / step)) % 2 == 0 {
-                            context.fill(Path(CGRect(x: x, y: y, width: step, height: step)), with: .color(.secondary.opacity(0.06)))
-                        }
-                    }
-                }.clipShape(RoundedRectangle(cornerRadius: 18))
+                PreviewCheckerboard().equatable()
                 if let image = EditorImageCache.image(clip.frames[frame]) {
                     Image(nsImage: image).resizable().interpolation(appearance.effectiveSmoothEdges ? .high : .none)
                         .shadow(color: .black.opacity(appearance.shadow ? 0.32 : 0), radius: 1.5 * scale, x: 0, y: scale)
@@ -694,6 +942,14 @@ private struct HotspotPreview: View {
                 set(min(clip.width - 0.01, max(0, (event.location.x - origin.x) / scale)),
                     min(clip.height - 0.01, max(0, (event.location.y - origin.y) / scale)))
             })
+            .overlay(alignment: .topTrailing) {
+                Text(clip.frameNumber(at: frame).label)
+                    .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6).padding(.vertical, 3)
+                    .background(.thinMaterial, in: Capsule()).padding(10)
+                    .allowsHitTesting(false)
+            }
         }
     }
 }
@@ -719,13 +975,13 @@ struct InteractionSettings: View {
                             Button(L("打开登录项设置")) { preferences.openLoginSettings() }
                         }.font(.caption)
                     }
-                    Toggle(L("启动后自动应用当前主题"), isOn: $preferences.applyAtLaunch)
+                    Toggle(L("启动后自动启用上次使用的主题"), isOn: $preferences.applyAtLaunch)
                     Toggle(L("启用主题时隐藏 Dock 图标"), isOn: $preferences.hideDockIconWhileRunning)
                     Text(runtime.enabled && preferences.hideDockIconWhileRunning
                          ? (NSApp.activationPolicy() == .accessory ? L("Dock 图标已隐藏，可从菜单栏重新打开 Gallery。") : L("正在隐藏 Dock 图标…"))
                          : L("隐藏后可从菜单栏重新打开 Gallery；停用主题后恢复 Dock 图标。"))
                         .font(.caption).foregroundStyle(.secondary)
-                    Text(L("请将应用放入「应用程序」后开启。存在待恢复记录时不会自动应用。"))
+                    Text(L("请将应用放入「应用程序」后开启。没有可用的上次主题或存在待恢复记录时，不会自动启用。"))
                         .font(.caption).foregroundStyle(.secondary)
                 }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -744,41 +1000,52 @@ struct InteractionSettings: View {
                     }))
                     Text(L("阴影在应用主题时预先生成并缓存，会增加准备时间和部分缓存；移动时不实时计算阴影。"))
                         .font(.caption).foregroundStyle(.secondary)
-                    if store.editingActiveTheme { Text(L("暂停此主题后可更改外观。")).font(.caption).foregroundStyle(.secondary) }
                   }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                }.disabled(store.editingActiveTheme)
+                }.disabled(!store.canEditThemeDefaults)
+                if runtime.enabled {
+                    Text(L("请先停用正在运行的主题，再更改外观、交互动画或应用排除列表。"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 GroupBox(L("交互动画")) {
                   VStack(alignment: .leading, spacing: 14) {
                     VStack(alignment: .leading, spacing: 14) {
-                        Toggle(L("启用待机动画"), isOn: $store.theme.idleEnabled)
+                        Toggle(L("启用待机动画"), isOn: Binding(get: { store.theme.idleEnabled }, set: store.setIdleEnabled))
                         NumericSlider(title: L("默认等待"), value: Binding(get: { store.theme.idleDelay }, set: { store.setDefaultIdleDelay($0) }), range: 1...60, unit: L("秒"), inputRange: 1...600, updatesWhileDragging: false)
                         Text(L("各角色可在「待机」页单独设置，未设置时使用此默认值。")).font(.caption).foregroundStyle(.secondary)
-                        Toggle(L("启用点按动画"), isOn: $store.theme.clickEnabled)
-                    }.disabled(store.editingActiveTheme)
+                        Toggle(L("启用点按动画"), isOn: Binding(get: { store.theme.clickEnabled }, set: store.setClickEnabled))
+                    }.disabled(!store.canEditThemeDefaults)
+                    Toggle(isOn: $preferences.fastClickFeedback) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(L("加快点按反馈"))
+                            Text(L("按下或松手时，加快播放开头变化细微的几帧。适用于所有主题。"))
+                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .accessibilityIdentifier("fast-click-feedback")
                     Toggle(isOn: $preferences.shakeToLocate) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(L("摇动鼠标指针以定位"))
-                            Text(L("快速来回移动鼠标指针以放大。")).font(.caption).foregroundStyle(.secondary)
+                            Text(L("系统定位关闭时，由 Gallery 识别快速大幅往返。")).font(.caption).foregroundStyle(.secondary)
                         }
                     }
-                    .help(L("连续快速往返甩动时临时放大，随后恢复。此开关控制 Gallery 的放大效果，系统自带的定位鼠标设置独立生效。"))
+                    .help(L("优先使用 macOS 摇动定位。此开关只控制 Gallery 的备用放大效果。"))
                   }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 GroupBox(L("在这些应用中暂停交互动画")) {
                   VStack(alignment: .leading, spacing: 10) {
                     ForEach(store.theme.excludedBundleIDs, id: \.self) { id in
-                        HStack { Text(id).font(.caption); Spacer(); Button(L("移除")) { store.theme.excludedBundleIDs.removeAll { $0 == id } } }
+                        HStack { Text(id).font(.caption); Spacer(); Button(L("移除")) { store.setAppExcluded(id, excluded: false) } }
                     }
-                    Menu(L("添加正在运行的应用…")) {
+                    Menu(L("添加正在运行的应用")) {
                         ForEach(NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && $0.bundleIdentifier != Bundle.main.bundleIdentifier }, id: \.processIdentifier) { app in
                             if let id = app.bundleIdentifier {
-                                Button(app.localizedName ?? id) { if !store.theme.excludedBundleIDs.contains(id) { store.theme.excludedBundleIDs.append(id) } }
+                                Button(app.localizedName ?? id) { store.setAppExcluded(id, excluded: true) }
                             }
                         }
                     }
                     Text(L("暂停交互时仍保留常态主题。游戏或使用自定义光标的应用可以加入此列表。")).font(.caption).foregroundStyle(.secondary)
                   }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                }.disabled(store.editingActiveTheme)
+                }.disabled(!store.canEditThemeDefaults)
             }.padding(.vertical, 2)
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
@@ -813,17 +1080,16 @@ struct InteractionSettings: View {
                     .help(L("保存修改并恢复系统光标后退出。"))
                     .accessibilityIdentifier("quit-gallery")
                 Spacer()
-                Button(L("完成")) { store.changed(); dismiss() }.keyboardShortcut(.defaultAction)
+                Button(L("完成")) { dismiss() }.keyboardShortcut(.defaultAction)
             }
         }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
-      }.frame(width: 590, height: 790)
+      }
         .onAppear { preferences.refreshLoginStatus() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in preferences.refreshLoginStatus() }
-        .alert(L("启动设置"), isPresented: Binding(get: { preferences.error != nil }, set: { if !$0 { preferences.error = nil } })) {
-            Button(L("好")) { preferences.error = nil }
-        } message: { Text(preferences.error ?? "") }
-        .onChange(of: store.theme.idleEnabled) { _, _ in store.changed() }
-        .onChange(of: store.theme.clickEnabled) { _, _ in store.changed() }
-        .onChange(of: store.theme.excludedBundleIDs) { _, _ in store.changed() }
+        .sheet(isPresented: Binding(get: { preferences.error != nil }, set: { if !$0 { preferences.error = nil } })) {
+            GalleryPrompt(title: L("启动设置"), message: preferences.error ?? "", primary: L("好"), cancel: nil) { _ in
+                preferences.error = nil
+            }
+        }
     }
 }

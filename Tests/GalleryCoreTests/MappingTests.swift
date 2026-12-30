@@ -50,7 +50,7 @@ final class MappingTests {
         var asset = role; asset.id = "com.apple.gallery.Imported.Extra"; asset.name = "Extra"
         return GalleryTheme(name: "Mapping fixture", roles: [role, alias, asset])
     }
-    func testIndependentCopiesAndVariantPhases() throws {
+    func testSharedMaterialSettingsAndVariantPhases() throws {
         let original = try fixture()
         var mapping = ThemeMapping.draft(for: original)
         expectEqual(mapping.sources.count, 2); expectEqual(mapping.bindings.count, 1)
@@ -62,19 +62,61 @@ final class MappingTests {
         for motion in [Motion.press, .hold, .release, .idle] {
             expectEqual(verticalBefore.clip(motion), original.roles[0].clip(motion))
         }
-        let index = try require(result.roles.firstIndex { $0.id == text })
-        result.roles[index].scale = 2.1
-        result.roles[index].clips["normal"]?.hotX = 9
-        result.roles[index].clips["press"]?.frames.reverse()
-        result.roles[index].variants["normal"]?[0].clip.hotY = 8
-        result.roles[index].idleDelayOverride = 31
-        result.roles[index].usesNative = true
-        expectEqual(result.roles.first { $0.id == vertical }, verticalBefore)
-        expectEqual(result.mapping?.sources, mapping.sources)
+        expectEqual(result.roles.first { $0.id == text }?.clip(.normal)?.frames.count, 1)
+        expectEqual(result.mapping?.sources[0].selectedVariants["normal"], "static")
+        expectEqual(result.mapping?.bindings[vertical]?.normalVariantID, nil)
+        result.updateRoleSettings(for: vertical) { role in
+            role.scale = 2.1
+            role.clips["normal"]?.hotX = 9
+            role.clips["press"]?.frames.reverse()
+            role.variants["normal"]?[0].clip.hotY = 8
+            role.idleDelayOverride = 31
+        }
+        let edited = try require(result.mapping?.sources[0])
+        expectEqual(edited.scale, 2.1)
+        expectEqual(edited.clip(.normal)?.hotX, 9)
+        expectEqual(edited.idleDelayOverride, 31)
+        for slot in result.roles {
+            expectEqual(slot.clips, edited.clips)
+            expectEqual(slot.variants, edited.variants)
+            expectEqual(slot.idleDelayOverride, edited.idleDelayOverride)
+            expectEqual(slot.scale, edited.scale)
+        }
         expectEqual(original.roles[0].scale, 1.2)
-        // Reopening and completing a draft must retain destination-only edits.
-        let reopened = try ThemeMapping.draft(for: result).applying(to: result, deleteUnused: false)
-        expectEqual(reopened.roles, result.roles)
+        // A moved slot must take its new material's settings, even when that
+        // leaves the previous material unused until a later session.
+        let spare = original.roles[2]
+        var moved = ThemeMapping.draft(for: result)
+        moved.bindings = [vertical: RoleMappingChoice(sourceID: spare.id)]
+        let kept = try moved.applying(to: result, deleteUnused: false)
+        expectEqual(kept.roles.first?.scale, spare.scale)
+        expectEqual(kept.mapping?.unusedSources.first, edited)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let url = root.appendingPathComponent("shared.gallery")
+        try ThemeFiles.save(kept, to: url)
+        let reopened = try ThemeFiles.load(url)
+        var later = ThemeMapping.draft(for: reopened)
+        later.bindings["com.apple.cursor.11"] = RoleMappingChoice(sourceID: text)
+        let rebound = try later.applying(to: reopened, deleteUnused: false)
+        let hand = try require(rebound.roles.first { $0.id == "com.apple.cursor.11" })
+        expectEqual(hand.scale, edited.scale)
+        expectEqual(hand.clips, edited.clips)
+        expectEqual(hand.variants, edited.variants)
+        expectEqual(hand.idleDelayOverride, edited.idleDelayOverride)
+        expectEqual(rebound.roles.first { $0.id == vertical }?.scale, spare.scale)
+        let reset = try later.restoringImportBindings.applying(to: rebound, deleteUnused: false)
+        expectEqual(reset.roles.first?.clips, edited.clips)
+        // For a divergent old archive, the first visible sibling wins.
+        result.roles[0].scale = 1.7
+        result.roles[0].clips["normal"]?.hotX = 10
+        let playback = result.sharingRoleSettings()
+        let migrated = try ThemeMapping.draft(for: result).applying(to: result, deleteUnused: false)
+        expectEqual(migrated, playback)
+        expectEqual(migrated.roles.first { $0.id == vertical }?.scale, 1.7)
+        expectEqual(migrated.mapping?.sources[0].clip(.normal)?.hotX, 10)
+        expectEqual(result.roles.first { $0.id == vertical }?.scale, 2.1)
         expectEqual(Set(result.roles.map(\.id)).count, result.roles.count)
     }
     func testUnusedDeletionAndPortablePool() throws {
@@ -169,7 +211,8 @@ final class MappingTests {
         expectFalse(result.roleFamily("com.apple.cursor.17") == result.roleFamily("com.apple.cursor.18"))
         expectFalse(result.roleFamily("com.apple.cursor.2") == result.roleFamily("com.apple.cursor.13"))
         expectEqual(result.roleFamily(text), result.roleFamily("com.apple.cursor.1"))
-        expectEqual(LibraryTheme(theme: result).roles.count, result.mapping!.bindings.count)
+        expectEqual(LibraryTheme(theme: result).roles.count, 1)
+        expectEqual(result.settingsFamily("com.apple.cursor.11"), result.settingsFamily("com.apple.cursor.12"))
         let data = try JSONEncoder().encode(result)
         expectEqual(try JSONDecoder().decode(GalleryTheme.self, from: data), result)
         var legacyAliases = theme.roles[0]; legacyAliases.id = "com.apple.coregraphics.Alias"; legacyAliases.scale = 2.5
@@ -266,7 +309,7 @@ final class MappingTests {
         let result = try mapping.applying(to: theme, deleteUnused: false)
         expectEqual(result.roles[0].variants["normal"]?.count, 32)
         expectEqual(result.roles[0].clip(.normal)?.frames.count, 1)
-        expectEqual(result.mapping?.sources[0].clip(.normal)?.frames.count, 2)
+        expectEqual(result.mapping?.sources[0].clip(.normal)?.frames.count, 1)
         expectEqual(source.clip(.normal)?.frames.count, 2)
     }
 }

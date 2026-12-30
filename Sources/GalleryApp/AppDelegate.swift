@@ -26,6 +26,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let store { store.importURL(url) } else { pendingURL = url }
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let store, store.hasFrameChanges {
+            store.editorWindow?.makeKeyAndOrderFront(nil)
+            store.confirmFrameChanges { [weak sender] in
+                DispatchQueue.main.async { sender?.terminate(nil) }
+            }
+            return .terminateCancel
+        }
         if let store, store.importing {
             pendingTermination = store.$importing.filter { !$0 }.first().receive(on: DispatchQueue.main).sink { [weak self, weak store] _ in
                 MainActor.assumeIsolated {

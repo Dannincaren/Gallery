@@ -6,11 +6,11 @@ struct UpdateSettingsSection: View {
     @ObservedObject var updates: AppUpdateChecker = .shared
     @State private var selectingDestination = false
     private func download(_ release: GalleryRelease) {
-        guard !selectingDestination, !updates.downloading else { return }
+        guard let package = release.package, !selectingDestination, !updates.downloading else { return }
         selectingDestination = true
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.zip]; panel.canCreateDirectories = true
-        panel.nameFieldStringValue = "Gallery-" + release.versionName + ".zip"
+        panel.nameFieldStringValue = "Gallery-\(release.versionName)-\(package.architecture.rawValue).zip"
         panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         panel.prompt = L("下载")
         panel.message = L("选择安装包的保存位置，下载完成后打开并替换 Gallery。")
@@ -46,14 +46,17 @@ struct UpdateSettingsSection: View {
                             switch updates.downloadState {
                             case .idle, .failed:
                                 HStack {
-                                    if release.package != nil {
-                                        Button(L("下载更新…")) { download(release) }
+                                    if let package = release.package {
+                                        Button(L("下载更新")) { download(release) }
                                             .disabled(selectingDestination).accessibilityIdentifier("download-update")
+                                        Text(verbatim: package.architecture == .arm64 ? "Apple Silicon" : "Intel")
+                                        Link(L("版本说明"), destination: release.url)
+                                    } else {
+                                        Link(L("打开发行页面"), destination: release.url)
                                     }
-                                    Link(L("版本说明"), destination: release.url)
                                 }
                                 if case .failed(let error) = updates.downloadState { Text(error).foregroundStyle(.red) }
-                                else if release.package == nil { Text(L("此版本未提供可验证的安装包，请前往发行页面。")) }
+                                else if release.package == nil { Text(L("未找到适合这台 Mac 的可验证安装包，请前往发行页面手动选择。")) }
                             case .downloading(let ratio):
                                 ProgressView(value: ratio).progressViewStyle(.linear)
                                 HStack {

@@ -163,9 +163,10 @@ struct RuntimeHarness {
                 hotSpot: NSPoint(x: originalArrowClip.hotX, y: originalArrowClip.hotY))
             var theme = try ThemeFiles.load(URL(fileURLWithPath: CommandLine.arguments[2])); theme.idleEnabled = false
             let engine = CursorRuntime(recoveryURL: root.appendingPathComponent("recovery.plist")); runtime = engine
+            let arrow = "com.apple.coregraphics.Arrow", link = "com.apple.cursor.13", horizontal = "com.apple.cursor.19", vertical = "com.apple.cursor.23"
+            theme.updateRoleSettings(for: horizontal) { $0.scale = 1.7 }
             if engine.hasRecovery { engine.recover() }; engine.start(theme)
             try verify(engine.enabled, engine.error ?? "启用失败"); engine.testRecognitionSuspended = true
-            let arrow = "com.apple.coregraphics.Arrow", link = "com.apple.cursor.13", horizontal = "com.apple.cursor.19", vertical = "com.apple.cursor.23"
             for id in [arrow, link, horizontal, vertical] {
                 engine.testIdentify([id]); try verify(engine.renderedFrame != nil, "角色没有提交缓存图像：\(id)")
             }
@@ -196,7 +197,7 @@ struct RuntimeHarness {
             try verify(engine.testRole.map(CursorCatalog.family) == CursorCatalog.family(arrow),
                        "迟到的调整角色观察覆盖了已更新的光标")
             print("PASS obsolete resize observation cannot override a newer cursor")
-            engine.testIdentify([link]); engine.setRoleScale(1.7, for: horizontal)
+            engine.testIdentify([link])
             try verify(engine.testRoleScale(horizontal) == 1.7 && engine.testRoleScale(link) == 1 && engine.testRoleScale(vertical) == 1, "独立大小在运行层串联")
             engine.setRoleIdleDelay(23, for: arrow); engine.testIdentify([arrow])
             try verify(engine.testEffectiveIdleDelay == 23, "运行层未使用角色待机时间")

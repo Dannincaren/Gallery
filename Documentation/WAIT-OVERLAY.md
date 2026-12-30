@@ -127,6 +127,6 @@ Mousecape-swiftUI 的项目说明明确采用超过 24 帧抽帧、调整帧时�
 
 `bash Scripts/wait-overlay-check.sh` 使用真实控制器与 AppKit 窗口，隐藏、显示和后台光标设置全部采用替身。覆盖正常移动无计时器、隐藏票去重、清理后重新取得后台控制、隐藏返回成功但未真正隐藏、活跃期间可见性失效且不追加 hide、即时首个移动与帧内合并、失败隐藏不清理普通资源、恢复、原应用自行隐藏、暂停、未知目标、自身应用、热点位置、动画保持与停用取消排队移动。替身会模拟真实的可见性变化，不能始终返回可见却把成功返回码当作隐藏生效。
 
-`bash Scripts/energy-check.sh` 还检查实际运行时的等待角色接管、独立点按、即时大小、移出后的角色隔离与停止清理，以及状态更新不再触发根对象发布。
+`bash Scripts/energy-check.sh` 还检查实际运行时的等待角色接管、独立点按、启用时读取的大小、移出后的角色隔离与停止清理，以及状态更新不再触发根对象发布。
 
 接口参考：[CGSEvent.h](https://github.com/NUIKit/CGSInternal/blob/master/CGSEvent.h)、[CGSWindow.h](https://github.com/NUIKit/CGSInternal/blob/master/CGSWindow.h)、[Apple 光标显示与隐藏](https://developer.apple.com/library/archive/documentation/GraphicsImaging/Conceptual/QuartzDisplayServicesConceptual/Articles/MouseCursor.html)。私有接口均在运行时检查，缺失时保持系统原生光标。

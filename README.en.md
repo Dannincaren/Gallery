@@ -7,7 +7,7 @@
   <p>
     <a href="https://github.com/Dannincaren/Gallery/releases/latest"><img src="https://img.shields.io/github/v/release/Dannincaren/Gallery?style=flat-square&label=release" alt="Latest release"></a>
     <img src="https://img.shields.io/badge/macOS-14%2B-555?style=flat-square" alt="macOS 14 and later">
-    <img src="https://img.shields.io/badge/Apple_Silicon_%26_Intel-Universal-555?style=flat-square" alt="Universal application for Apple Silicon and Intel">
+    <img src="https://img.shields.io/badge/Apple_Silicon_%26_Intel-arm64_%7C_x86__64-555?style=flat-square" alt="Separate Apple silicon and Intel downloads">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-noncommercial-76634c?style=flat-square" alt="Noncommercial license"></a>
   </p>
   <p><a href="https://github.com/Dannincaren/Gallery/releases/latest"><b>Download</b></a> · <a href="#quick-start">Quick start</a> · <a href="https://github.com/Dannincaren/Gallery/issues/new/choose">Report an issue</a></p>
@@ -18,7 +18,10 @@ Gallery is a macOS cursor customization and editing app built on [Mousecape](htt
 <a id="quick-start"></a>
 ## Quick start
 
-1. **Install:** Download `Gallery-macOS.zip` from [Releases](https://github.com/Dannincaren/Gallery/releases/latest), unzip it, and move `Gallery.app` to Applications. Requires macOS 14 or later; supports Apple Silicon and Intel.
+1. **Install on macOS 14 or later.** Open [Releases](https://github.com/Dannincaren/Gallery/releases/latest). Choose `Gallery-macOS-arm64.zip` for Apple silicon or `Gallery-macOS-x86_64.zip` for Intel. Unzip it and move `Gallery.app` to Applications.
+
+   **Upgrading from 1.1.x or earlier?** Open the release page and choose a ZIP manually. Stop the active theme and quit Gallery before replacing the app. From 1.2.0 onward, Settings selects the matching download.
+
 2. **Import:** Click **＋** at the top right to choose a file or folder, or drop one into the window. The complete import guide opens the first time; reopen it with **ⓘ** beside the title. For packages containing multiple sets or variants, choose what to keep and preview materials on demand.
 3. **Apply:** Click a card to select it, then **▶** to start. Click the selected or active card again to edit it. Click **⏸** to stop and restore your cursors. Menu bar controls remain available after closing the window.
 
@@ -32,11 +35,11 @@ The built-in demo is drawn by this project and needs no external artwork. Only t
 | --- | --- |
 | Animation | Normal and idle loops, press, hold, and release. Hold assets loop until mouse-up; each role can override its idle delay |
 | Visual editing | Pick or enter hotspots; adjust dimensions and frame timing; duplicate, replace, append, move, or delete the current frame; preview animations |
-| Custom mapping | Connect 46 detailed macOS destinations visually; edit independent copies when one source supplies several roles; undo and restore imported assignments |
+| Custom mapping | Group 46 macOS cursors by material. Each group shares size, hotspot and animation settings. Search, undo, redo and restore imported pairings. |
 | Size and appearance | Independent theme-wide and per-role size, with 25%–300% controls additionally constrained by actual image-size bounds; optional antialiasing and soft shadows, with a per-theme pixel-art override for smoothing |
 | Theme gallery | Static covers, custom cover frames, search, drag reordering, rename, export, and move whole themes to Trash |
-| Role mixing | Use another theme's material for one role, keep a native cursor, or switch between several variants for the same role |
-| Everyday controls | Launch at login, apply on launch, hide the Dock icon while active, shake to enlarge, and pause interactions in selected apps; quit and check for updates from Settings |
+| Role mixing | Choose Add Another Variant to add material from a file or another theme. Switch back to earlier variants at any time. Unpaired cursors keep their system appearance. |
+| Everyday controls | Launch at login, apply the last used theme on launch, hide the Dock icon while active, shake to enlarge, and pause interactions in selected apps; quit and check for updates from Settings |
 
 Roles include normal, help, link, working in background, busy, precision/text selection, move, and directional resize. Windows-only roles remain editable assets. macOS and the foreground app determine which roles are actually displayed.
 
@@ -51,7 +54,7 @@ Roles include normal, help, link, working in background, busy, precision/text se
 | Folder / `.inf` | CUR/ANI assets with their installation configuration; independently configured sets can be imported separately |
 | `.zip` | Common compression, ZIP64, Unicode and common legacy Chinese filenames; extracts only requested content |
 | `.exe` | Supported .NET resources, .NET single-file bundles, Inno Setup, and ZIP self-extractors |
-| Within the editor | PNG sequences, GIF, CUR, and ANI; append frames or replace an animation |
+| Within the editor | Append frames or create a variant or role using PNG sequences, GIF, CUR, or ANI |
 
 Outer ZIP/EXE packages can be up to **2 GB**. Individual cursors are limited to 40 MB, ordinary expanded sets to 80 MB, with separate bounds on counts and image dimensions. Select variants before importing; each set becomes a separate theme. Other packers, encrypted archives, download launchers, or damaged files may need manual extraction to a CUR/ANI folder first. See [format compatibility](Documentation/COMPATIBILITY.md) for exact limits.
 
@@ -59,7 +62,7 @@ Outer ZIP/EXE packages can be up to **2 GB**. Individual cursors are limited to 
 
 - **Input Monitoring** enables read-only mouse event listening. Gallery does not record keys, intercept clicks, or require Accessibility permission. Without it, fallback mouse events and counters are used; responsiveness can differ across apps.
 - **Themes stay on your Mac.** The app does not upload imported cursor assets or require an online theme service.
-- **Updates connect only on request.** Check public GitHub release information without sending theme assets or account credentials. Download packages directly in Settings with progress and cancellation. Open the verified package to replace the app.
+- **Updates connect only on request.** Gallery checks GitHub without sending theme assets or account credentials. Settings selects the build for your Mac and shows progress and cancellation controls. If no verifiable package matches, use the release page.
 - **Back up before applying; restore when stopping.** Stop or quit normally to restore your previous cursors. After a crash or force quit, reopen Gallery and use recovery. Avoid running another automatic cursor-replacement app at the same time.
 - **Compatibility has limits:** Gallery uses private macOS cursor interfaces. Some application-drawn cursors and system security screens may remain native, and macOS updates can affect compatibility.
 
@@ -77,7 +80,7 @@ Check that the theme is active, an animated material is selected, and the corres
 <details>
 <summary>Why is a theme locked, or its preview button unavailable?</summary>
 
-Stop the active theme before editing material or playing its editor preview. Other themes remain editable. Theme and role size can be adjusted while active. Previews pause when hidden, inactive, or covered by settings to reduce resource use.
+Pause the active theme to adjust theme and role sizes, edit artwork, or play its editor preview. Other themes remain editable. Previews pause when hidden, inactive, or covered by settings to reduce resource use.
 
 </details>
 
@@ -112,18 +115,18 @@ bash Scripts/check.sh
 bash Scripts/localization-check.sh
 bash Scripts/update-check.sh
 bash Scripts/import-preview-check.sh
-GALLERY_UNIVERSAL=1 bash Scripts/build.sh
+bash Scripts/build-release.sh
 ```
 
-Outputs are `dist/Gallery.app` and `dist/Gallery-macOS.zip`; local debug symbols remain in `dist/Symbols`. Default core and language checks do not modify system cursors. System integration checks require a desktop session and a separate recovery journal and must be run explicitly.
+Find both ZIP files and `SHA256SUMS.txt` in `dist`. Each app and its local debug symbols are under `dist/arm64` or `dist/x86_64`. Run `bash Scripts/build.sh` for a host-only build. Default core and language checks leave system cursors unchanged.
 
 Convert a supported Windows cursor package without opening the editor:
 
 ```sh
-./dist/Gallery.app/Contents/MacOS/Gallery --convert-windows /path/to/cursors.exe /path/to/theme.gallery
+./dist/$(uname -m)/Gallery.app/Contents/MacOS/Gallery --convert-windows /path/to/cursors.exe /path/to/theme.gallery
 ```
 
-[Report bugs or request features](https://github.com/Dannincaren/Gallery/issues/new/choose) in English or Chinese, or contribute a change. Include app/macOS versions and reproducible steps; omit private information and artwork you cannot redistribute. See [contributing](CONTRIBUTING.md), [testing](Documentation/TESTING.md), and the [1.1.0 release notes](Documentation/RELEASE-1.1.0.md). Use the [private reporting channel](SECURITY.md) for security issues; see the [security review](Documentation/SECURITY-1.1.0.md) for hardening scope.
+[Report bugs or request features](https://github.com/Dannincaren/Gallery/issues/new/choose) in English or Chinese, or contribute a change. Include app/macOS versions and reproducible steps; omit private information and artwork you cannot redistribute. See [contributing](CONTRIBUTING.md), [testing](Documentation/TESTING.md), and the [1.2.0 release notes](Documentation/RELEASE-1.2.0.md). Use the [private reporting channel](SECURITY.md) for security issues; see the [security review](Documentation/SECURITY-1.1.0.md) for hardening scope.
 
 ## License and credits
 

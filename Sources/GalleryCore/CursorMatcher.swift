@@ -4,6 +4,7 @@ import AppKit
 /// can crop transparent padding and scale a registered image; exact PNG/TIFF
 /// hashes are not an appropriate semantic cursor identity.
 public struct CursorFingerprint: Hashable, Sendable {
+    fileprivate static let maximumPixelDimension = 2048
     let pixels: [UInt8]
     let aspect: Int
     let hotX: Int
@@ -13,7 +14,7 @@ public struct CursorFingerprint: Hashable, Sendable {
         self.init(image: image, width: width, height: height, hotX: hotX, hotY: hotY)
     }
     public init?(image: CGImage, width: Double, height: Double, hotX: Double, hotY: Double) {
-        guard width > 0, height > 0, image.width <= 2048, image.height <= 2048 else { return nil }
+        guard width > 0, height > 0, image.width <= Self.maximumPixelDimension, image.height <= Self.maximumPixelDimension else { return nil }
         let w = image.width, h = image.height
         var rgba = [UInt8](repeating: 0, count: w * h * 4)
         let ok = rgba.withUnsafeMutableBytes { buffer -> Bool in
@@ -24,9 +25,18 @@ public struct CursorFingerprint: Hashable, Sendable {
         }
         guard ok else { return nil }
         var minX = w, minY = h, maxX = -1, maxY = -1
-        for y in 0..<h { for x in 0..<w where rgba[(y * w + x) * 4 + 3] > 12 {
-            minX = min(minX, x); maxX = max(maxX, x); minY = min(minY, y); maxY = max(maxY, y)
-        } }
+        // Only the first and last visible pixels of a row can expand
+        // the bounds. Stop at the first hit on each side of dense artwork.
+        for y in 0..<h {
+            let row = y * w * 4 + 3
+            var left = 0
+            while left < w && rgba[row + left * 4] <= 12 { left += 1 }
+            if left == w { continue }
+            var right = w - 1
+            while right > left && rgba[row + right * 4] <= 12 { right -= 1 }
+            minX = min(minX, left); maxX = max(maxX, right)
+            minY = min(minY, y); maxY = y
+        }
         guard maxX >= minX, maxY >= minY else { return nil }
         let bw = maxX - minX + 1, bh = maxY - minY + 1
         var sample: [UInt8] = []; sample.reserveCapacity(24 * 24 * 4)
@@ -83,30 +93,52 @@ public struct CursorMatcher: Sendable {
         var priority = Int.min
     }
     private var entries: [CursorFingerprint: Entry] = [:]
-    private var animatedFrameCounts = Set<Int>()
+    private var animatedFrameCounts: [Int] = []
+    private mutating func recordFrameCount(_ count: Int) {
+        guard count > 1, !animatedFrameCounts.contains(count) else { return }
+        animatedFrameCounts.append(count)
+        animatedFrameCounts.sort()
+    }
     public init() {}
     public mutating func addRepresentations(_ dictionary: [String: Any], role: String, applied: Bool = false) {
+        addRepresentations(dictionary, roles: [role], applied: applied)
+    }
+    public mutating func addRepresentations(_ dictionary: [String: Any], roles: [String], applied: Bool) {
+        guard !roles.isEmpty else { return }
         for data in dictionary["Representations"] as? [Data] ?? [] {
             var one = dictionary; one["Representations"] = [data]
-            if let clip = try? CursorImages.fromCape(one) { add(clip, role: role, applied: applied) }
+            guard let strip = try? CursorImages.capeStrip(one) else { continue }
+            // Use exactly the same indices as CursorClip.sampled(). The
+            // recovery and export paths still retain the complete originals.
+            let count = min(strip.count, 24)
+            recordFrameCount(count)
+            for i in 0..<count {
+                guard let frame = strip.frame(i * strip.count / count),
+                      let sample = CursorFingerprint(image: frame, width: strip.width, height: strip.height,
+                                                     hotX: strip.hotX, hotY: strip.hotY) else { continue }
+                for role in roles { insert(sample, role: role, applied: applied) }
+            }
         }
     }
     public mutating func add(_ clip: CursorClip, role: String, applied: Bool = false) {
-        if clip.frames.count > 1 { animatedFrameCounts.insert(clip.sampled().frames.count) }
-        for frame in clip.sampled().frames {
+        let sampled = clip.sampled()
+        recordFrameCount(sampled.frames.count)
+        for frame in sampled.frames {
             if let sample = CursorFingerprint(data: frame, width: clip.width, height: clip.height, hotX: clip.hotX, hotY: clip.hotY) {
-                var entry = entries[sample] ?? Entry()
-                // Drag aliases can expose the same system image as an arrow
-                // or pointing hand. Prefer the primary semantic role rather
-                // than keeping the previous drag/arrow family indefinitely.
-                let priority = ["com.apple.coregraphics.Alias", "com.apple.coregraphics.Copy", "com.apple.cursor.5"].contains(role) ? -1 : 0
-                if priority < entry.priority { continue }
-                if priority > entry.priority { entry = Entry(priority: priority) }
-                entry.roles.insert(role)
-                if applied { entry.applied.insert(role) }
-                entries[sample] = entry
+                insert(sample, role: role, applied: applied)
             }
         }
+    }
+    private mutating func insert(_ sample: CursorFingerprint, role: String, applied: Bool) {
+        // Drag aliases can expose the same system image as an arrow
+        // or pointing hand. Prefer the primary semantic role.
+        let priority = ["com.apple.coregraphics.Alias", "com.apple.coregraphics.Copy", "com.apple.cursor.5"].contains(role) ? -1 : 0
+        var entry = entries[sample] ?? Entry()
+        guard priority >= entry.priority else { return }
+        if priority > entry.priority { entry = Entry(priority: priority) }
+        entry.roles.insert(role)
+        if applied { entry.applied.insert(role) }
+        entries[sample] = entry
     }
     private func identify(_ sample: CursorFingerprint) -> CursorIdentification {
         if let exact = entries[sample] { return .init(roles: exact.roles.sorted(), appliedRoles: exact.applied.sorted()) }
@@ -139,15 +171,19 @@ public struct CursorMatcher: Sendable {
             let result = identify(sample)
             if !result.roles.isEmpty { return result }
         }
-        let counts = frameCount > 1 ? [frameCount] : animatedFrameCounts.sorted()
+        let counts = frameCount > 1 ? [frameCount] : animatedFrameCounts
+        // Explicit frame counts come with a logical height in points. Live
+        // snapshots instead report the full strip in pixels, so a 69 pt
+        // resize cursor on a 2x screen already exceeds 128 pixels per frame.
+        let heightLimit = frameCount > 1 ? 128.0 : Double(CursorFingerprint.maximumPixelDimension)
         for count in counts where count > 1 && image.height % count == 0 {
-            let pointsHigh = frameCount > 1 ? height : height / Double(count)
-            guard (1...128).contains(pointsHigh), hotY < pointsHigh else { continue }
+            let frameHeight = frameCount > 1 ? height : height / Double(count)
+            guard (1...heightLimit).contains(frameHeight), hotY < frameHeight else { continue }
             let pixelsHigh = image.height / count
             var roles: Set<String>?, applied: Set<String>?
-            for index in Set([0, count / 2, count - 1]) {
+            for index in (count == 2 ? [0, 1] : [0, count / 2, count - 1]) {
                 guard let cropped = image.cropping(to: CGRect(x: 0, y: index * pixelsHigh, width: image.width, height: pixelsHigh)),
-                      let sample = CursorFingerprint(image: cropped, width: width, height: pointsHigh, hotX: hotX, hotY: hotY) else { roles = []; break }
+                      let sample = CursorFingerprint(image: cropped, width: width, height: frameHeight, hotX: hotX, hotY: hotY) else { roles = []; break }
                 let found = identify(sample)
                 roles = roles.map { $0.intersection(found.roles) } ?? Set(found.roles)
                 applied = applied.map { $0.intersection(found.appliedRoles) } ?? Set(found.appliedRoles)

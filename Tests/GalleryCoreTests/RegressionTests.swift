@@ -253,19 +253,19 @@ final class RegressionTests {
     }
     func testShakeEnvelopeDoesNotRestartAndShrinksSmoothly() {
         var shake = PointerShake()
-        for (i, x) in [0.0, 70, -70, 70, -70].enumerated() { shake.observe(x: x, y: 0, at: Double(i) * 0.05) }
+        for (i, x) in [0.0, 140, -140, 140, -140].enumerated() { shake.observe(x: x, y: 0, at: Double(i) * 0.05) }
         let initial = shake.scale(at: 0.3)
-        for i in 0..<8 { shake.observe(x: i % 2 == 0 ? 70 : -70, y: 0, at: 0.3 + Double(i) * 0.025) }
+        for i in 0..<8 { shake.observe(x: i % 2 == 0 ? 140 : -140, y: 0, at: 0.3 + Double(i) * 0.025) }
         expectEqual(initial, 2); expectEqual(shake.scale(at: 0.5), 2)
         var previous = 2.0
         for i in 0...30 {
-            let next = shake.scale(at: 0.6 + Double(i) / 120)
+            let next = shake.scale(at: 0.55 + Double(i) / 120)
             expectFalse(next > previous + 0.000001)
             expectFalse(previous - next > 0.06)
             previous = next
         }
         expectEqual(shake.scale(at: 0.85), 1, accuracy: 0.000001)
-        expectEqual(shake.nextDeadline(at: 0.3)!, 0.6, accuracy: 0.000001)
+        expectEqual(shake.nextDeadline(at: 0.3)!, 0.60, accuracy: 0.000001)
     }
     func testHighResolutionStaticCursorObservation() throws {
         let clip = CursorClip(frames: [try ImportTests().frame(.red)], hotX: 4, hotY: 4)
@@ -306,13 +306,98 @@ final class RegressionTests {
         theme.roles[0].idleDelayOverride = 0; expectThrows(try theme.validate())
         theme.roles[0].idleDelayOverride = .infinity; expectThrows(try theme.validate())
     }
-    func testResizeCornerHysteresis() {
-        var latch = ResizeCornerLatch()
-        expectFalse(latch.update(rightDistance: 8, bottomDistance: 8))
-        expectEqual(latch.update(rightDistance: 4, bottomDistance: 4), true)
-        expectEqual(latch.update(rightDistance: 6, bottomDistance: 6), true)
-        expectFalse(latch.update(rightDistance: 8, bottomDistance: 6))
-        expectFalse(latch.update(rightDistance: 8, bottomDistance: 8))
+    func testWindowResizeIdentification() throws {
+        let slots = [33, 34, 35, 29, 30, 37, 28, 32]
+        var matcher = CursorMatcher()
+        var resources: [(String, [String: Any], Bool)] = []
+        let frames = ImportTests()
+        for (index, slot) in slots.enumerated() {
+            let id = "com.apple.cursor.\(slot)"
+            expectEqual(CursorCatalog.isResize(id), true)
+            expectEqual(NativeCursorCatalog.identity(id), id)
+            let native = try frames.frame(NSColor(white: CGFloat(index) / 8, alpha: 1))
+            let themed = try frames.frame(NSColor(red: 1, green: CGFloat(index) / 8, blue: 0, alpha: 1))
+            for applied in [false, true] {
+                let clip = CursorClip(frames: applied ? [themed, themed] : [native], hotX: 16, hotY: 16)
+                let resource = try CursorImages.capeDictionary(clip)
+                matcher.addRepresentations(resource, role: id, applied: applied)
+                resources.append((id, resource, applied))
+            }
+        }
+        for (id, resource, applied) in resources {
+            let image = try CursorImages.bitmap((resource["Representations"] as! [Data])[0])
+            let found = matcher.identify(image: image, width: 32, height: Double(image.height), hotX: 16, hotY: 16)
+            expectEqual(found, CursorIdentification(roles: [id], appliedRoles: applied ? [id] : []))
+        }
+    }
+    func testSharedRegistrationAndPreview() throws {
+        let red = try ImportTests().frame(.red), blue = try ImportTests().frame(.blue)
+        let clip = CursorClip(frames: [red, blue], frameDuration: 0.1, width: 30, height: 31, hotX: 1, hotY: 2)
+        var encoder = CursorRegistrationEncoder(smoothEdges: true)
+        let first = try encoder.encode(clip)
+        var shifted = clip
+        shifted.hotX = 20
+        shifted.frameDuration = 0.17
+        let second = try encoder.encode(shifted)
+        let again = try encoder.encode(clip)
+        expectEqual(again["Representations"] as? [Data], first["Representations"] as? [Data])
+        expectEqual(second["HotSpotX"] as? Double, 20)
+        expectEqual(second["FrameDuration"] as? Double, 0.17)
+        expectEqual(again["HotSpotX"] as? Double, 1)
+        expectEqual(again["FrameDuration"] as? Double, 0.1)
+        var matcher = CursorMatcher()
+        matcher.addRepresentations(first, roles: ["com.apple.coregraphics.Copy", "a", "b"], applied: true)
+        matcher.addRepresentations(second, role: "c")
+        expectEqual(matcher.matchCurrent(again), ["a", "b"])
+        expectEqual(matcher.matchCurrent(second), ["c"])
+        var malformed = first
+        malformed["FrameCount"] = 241
+        matcher.addRepresentations(malformed, role: "invalid")
+        malformed["FrameCount"] = 2
+        malformed["HotSpotY"] = Double.infinity
+        matcher.addRepresentations(malformed, role: "invalid")
+        expectEqual(matcher.matchCurrent(again), ["a", "b"])
+        // A re-encoded PNG can have different metadata. Compare visible
+        // pixels on the same premultiplied sRGB grid instead.
+        func pixels(_ image: CGImage) throws -> Data {
+            let canvas = try require(CGContext(data: nil, width: image.width, height: image.height,
+                bitsPerComponent: 8, bytesPerRow: image.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            canvas.setBlendMode(.copy)
+            canvas.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            return Data(bytes: try require(canvas.data), count: canvas.bytesPerRow * image.height)
+        }
+        for shadow in [false, true] {
+            var renderer = CursorAppearanceRenderer(CursorAppearance(shadow: shadow))
+            let rendered = try renderer.render(clip)
+            for (i, frame) in clip.frames.enumerated() {
+                let expected = try CursorImages.bitmap(rendered.frames[i])
+                let actual = try renderer.preview(frame, clip: clip)
+                expectEqual(expected.width, actual.width)
+                expectEqual(expected.height, actual.height)
+                expectEqual(try pixels(actual), try pixels(expected))
+            }
+        }
+    }
+    func testRetinaResizeFilmstrip() throws {
+        let id = "com.apple.cursor.34"
+        let red = try ImportTests().frame(.red), blue = try ImportTests().frame(.blue)
+        let clip = CursorClip(frames: (0..<24).map { $0 < 12 ? red : blue },
+                              width: 69, height: 69, hotX: 32, hotY: 32)
+        let resource = try CursorImages.capeDictionary(clip)
+        var matcher = CursorMatcher()
+        matcher.addRepresentations(resource, role: id, applied: true)
+        let expected = CursorIdentification(roles: [id], appliedRoles: [id])
+        for data in resource["Representations"] as! [Data] {
+            let image = try CursorImages.bitmap(data)
+            let scale = Double(image.width) / clip.width
+            expectEqual(matcher.identify(image: image, width: Double(image.width), height: Double(image.height),
+                                         hotX: clip.hotX * scale, hotY: clip.hotY * scale), expected)
+            expectEqual(matcher.identify(image: image, width: clip.width, height: clip.height,
+                                         hotX: clip.hotX, hotY: clip.hotY, frameCount: 24), expected)
+            expectEqual(matcher.identify(image: image, width: 138, height: 138,
+                                         hotX: 64, hotY: 64, frameCount: 24), .unknown)
+        }
     }
     func testRoleFamiliesIgnoreNamesAndSeparateSizes() {
         expectEqual(CursorCatalog.family("com.apple.cursor.17"), CursorCatalog.family("com.apple.cursor.19"))
@@ -322,15 +407,114 @@ final class RegressionTests {
     }
     func testDeliberateShakeAndRecovery() {
         var shake = PointerShake()
-        for (i, x) in [0.0, 70, -70, 70, -70].enumerated() { shake.observe(x: x, y: 0, at: Double(i) * 0.05) }
+        for (i, x) in [0.0, 140, -140, 140, -140].enumerated() { shake.observe(x: x, y: 0, at: Double(i) * 0.05) }
         expectGreater(shake.scale(at: 0.25), 1.5)
         expectEqual(shake.scale(at: 1), 1)
         expectEqual(shake.nextDeadline(at: 1), nil)
         shake.reset()
         for i in 0..<40 { shake.observe(x: Double(i) * 80, y: 0, at: Double(i) * 0.04) }
         expectEqual(shake.scale(at: 1.6), 1)
-        for i in 0..<6 { shake.observe(x: i % 2 == 0 ? 70 : -70, y: 0, at: 2 + Double(i)) }
+        for i in 0..<6 { shake.observe(x: i % 2 == 0 ? 140 : -140, y: 0, at: 2 + Double(i)) }
         expectEqual(shake.scale(at: 7), 1)
+    }
+    func testSmallRapidMovementsAreNotShakes() {
+        // A burst of tiny reversals used to add up to a long path, especially
+        // after a single fast sweep. Check every sample, including the attack.
+        for lead in [0.0, 600.0] {
+            var shake = PointerShake()
+            shake.observe(x: -lead, y: 0, at: 0)
+            for i in 1...60 {
+                let t = Double(i) * 0.012
+                shake.observe(x: i.isMultiple(of: 2) ? 70 : -70, y: Double(i % 3) * 5, at: t)
+                expectEqual(shake.nextDeadline(at: t), nil)
+            }
+        }
+        var shake = PointerShake()
+        for (i, x) in [0.0, 90, -90, 50, 38, 45, 40, 46].enumerated() {
+            shake.observe(x: x, y: 0, at: Double(i) * 0.03)
+        }
+        expectEqual(shake.nextDeadline(at: 0.22), nil)
+    }
+    func testLoopOverridesRespectInput() {
+        let original = CursorClip(frames: [Data([1]), Data([2])])
+        for state in Motion.allCases { expectEqual(original.loops(in: state), state.loops) }
+        var m = RoleInteractionMachine(now: 0)
+        m.selectRole("arrow", now: 0)
+        m.down(now: 0, pressDuration: 0.1, enabled: true, split: false, releaseDuration: 0.1,
+               loopPress: true, loopRelease: true)
+        m.tick(now: 1, idleDelay: 1, idleEnabled: true)
+        expectEqual(m.motion, .press)
+        expectEqual(m.transitionDeadline, nil)
+        m.up(now: 1, enabled: true)
+        m.tick(now: 1.5, idleDelay: 1, idleEnabled: true)
+        expectEqual(m.motion, .release)
+        expectEqual(m.canEnterIdle, true)
+        m.activity(now: 1.6)
+        expectEqual(m.motion, .normal)
+        m.down(now: 2, pressDuration: 0.1, enabled: true, split: false, releaseDuration: 0.2, loopRelease: true)
+        m.up(now: 2.01, enabled: true)
+        expectEqual(m.motion, .release)
+        m.tick(now: 4, idleDelay: 1, idleEnabled: true)
+        expectEqual(m.motion, .idle)
+    }
+    func testLocateAfterSustainedReturns() {
+        var shake = PointerShake()
+        for (i, x) in [0.0, 130, -130, 130].enumerated() {
+            shake.observe(x: x, y: x * 0.1, at: Double(i) * 0.085)
+        }
+        expectEqual(shake.nextDeadline(at: 0.26), nil)
+        shake.interrupt()
+        shake.observe(x: -130, y: -13, at: 0.34)
+        expectEqual(shake.nextDeadline(at: 0.34), nil)
+        for (i, x) in [0.0, 130, -130, 130, -130].enumerated() {
+            shake.observe(x: x, y: x * 0.1, at: 1 + Double(i) * 0.085)
+        }
+        expectGreater(shake.scale(at: 1.44), 1.5)
+        for (radius, dt) in [(90.0, 0.045), (140, 0.17)] {
+            shake.reset()
+            for i in 0..<10 {
+                let t = Double(i) * dt
+                shake.observe(x: i.isMultiple(of: 2) ? -radius : radius, y: 0, at: t)
+                expectEqual(shake.nextDeadline(at: t), nil)
+            }
+        }
+    }
+    func testCircularMotionDoesNotLocatePointer() {
+        for hz in [60, 90, 125, 240, 1000] {
+            for radius in [42.0, 80, 120, 200] {
+                for ratio in [1.0, 0.6, 0.4] {
+                    var shake = PointerShake()
+                    var triggered = false
+                    for i in 0...hz {
+                        let t = Double(i) / Double(hz), phase = 15 * Double.pi * t + 0.2
+                        let x = radius * sin(phase), y = ratio * radius * cos(phase)
+                        shake.observe(x: 400 + 0.8 * x - 0.6 * y, y: 300 + 0.6 * x + 0.8 * y, at: t)
+                        triggered = triggered || shake.nextDeadline(at: t) != nil
+                    }
+                    expectFalse(triggered)
+                }
+            }
+        }
+    }
+    func testBroadShakeAcrossDirectionsAndSampleRates() {
+        for (dx, dy) in [(1.0, 0.0), (0, 1), (-0.8, 0.6)] {
+            for hz in [60, 125, 1000] {
+                var shake = PointerShake()
+                for i in 0...(hz / 3) {
+                    let t = Double(i) / Double(hz), x = 140 * sin(t * 12 * Double.pi)
+                    let jitter = 2 * cos(t * 42 * Double.pi)
+                    shake.observe(x: 400 + dx * x - dy * jitter, y: 300 + dy * x + dx * jitter, at: t)
+                }
+                expectGreater(shake.scale(at: 0.35), 1.5)
+                shake.reset()
+                expectEqual(shake.nextDeadline(at: 0.35), nil)
+            }
+        }
+        var shake = PointerShake()
+        for (i, x) in [0.0, 140, -140, 140, -140].enumerated() {
+            shake.observe(x: x, y: 0, at: Double(i) * 0.26)
+            expectEqual(shake.nextDeadline(at: Double(i) * 0.26), nil)
+        }
     }
     func testGalleryCoverUsesArrowFirstFrameAndLegacyCache() throws {
         let red = try ImportTests().frame(.red), blue = try ImportTests().frame(.blue)
@@ -347,7 +531,20 @@ final class RegressionTests {
         let updated = ThemeLibrary.thumbnails(id: id, theme: changed, previous: row)
         expectFalse(updated.coverKey == row.coverKey)
         expectFalse(updated.cover == cover)
-        expectEqual(ThemeLibrary.thumbnails(id: id, theme: GalleryTheme(name: "No arrow", roles: [link]), previous: nil).cover, nil)
+        let other = CursorRole(id: "com.apple.cursor.4", name: "Other", clips: ["normal": CursorClip(frames: [red])])
+        var noArrow = GalleryTheme(name: "No arrow", roles: [link, other])
+        var fallback = ThemeLibrary.thumbnails(id: id, theme: noArrow, previous: row)
+        expectEqual(fallback.cover, updated.cover)
+        expectFalse(ThemeLibrary.needsThumbnails(fallback))
+        fallback.cover = nil; fallback.coverKey = nil
+        expectEqual(ThemeLibrary.needsThumbnails(fallback), true)
+        expectEqual(fallback.displayCover, fallback.roles.first?.thumbnail)
+        fallback.roles[0].thumbnail = nil
+        expectEqual(fallback.displayCover, fallback.roles[1].thumbnail)
+        noArrow.roles.removeFirst()
+        expectEqual(ThemeLibrary.thumbnails(id: id, theme: noArrow, previous: fallback).cover, cover)
+        noArrow.coverFrame = blue
+        expectEqual(noArrow.displayCover, blue)
         var json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(row)) as! [String: Any]
         json.removeValue(forKey: "cover"); json.removeValue(forKey: "coverKey")
         let legacy = try JSONDecoder().decode(LibraryTheme.self, from: JSONSerialization.data(withJSONObject: json))
@@ -399,10 +596,23 @@ final class RegressionTests {
         var clip = CursorClip(frames: [red, blue])
         expectEqual(try clip.duplicateFrame(at: 0), 1)
         expectEqual(clip.frames, [red, red, blue])
+        expectEqual(clip.frameNumbers, [FrameNumber(1), FrameNumber(1, copy: 1), FrameNumber(2)])
+        for invalid in [[FrameNumber(0), FrameNumber(1), FrameNumber(2)], [FrameNumber(1), FrameNumber(1), FrameNumber(2)], [FrameNumber(1)]] {
+            var malformed = clip
+            malformed.frameNumbers = invalid
+            expectThrows(try malformed.validate())
+        }
+        var invalidBaseline = clip
+        invalidBaseline.originalFrames = []
+        expectThrows(try invalidBaseline.validate())
+        var still = clip
+        still.useStill(red)
+        try still.validate()
+        expectEqual(still.frameNumbers, nil)
         expectEqual(clip.duration, 0.15, accuracy: 0.00001)
         expectThrows(try clip.duplicateFrame(at: 8))
-        var full = CursorClip(frames: Array(repeating: red, count: 240))
-        expectThrows(try full.duplicateFrame(at: 0)); expectEqual(full.frames.count, 240)
+        var full = CursorClip(frames: Array(repeating: red, count: CursorClip.maximumFrames))
+        expectThrows(try full.duplicateFrame(at: 0)); expectEqual(full.frames.count, CursorClip.maximumFrames)
     }
     func testRolePresentationArchiveAndLegacyDefaults() throws {
         let clip = CursorClip(frames: [try ImportTests().frame(.red)])
@@ -419,18 +629,30 @@ final class RegressionTests {
         role = try ThemeFiles.load(url).roles[0]
         expectEqual(role.scale, 1); expectFalse(role.usesNative); expectEqual(role.sourceThemeName, nil)
     }
-    func testMixedRoleTemplatePreservesTargetAndOtherRoles() throws {
+    func testNewVariantPreservesTargetAndOtherRoles() throws {
         let red = CursorClip(frames: [try ImportTests().frame(.red)]), blue = CursorClip(frames: [try ImportTests().frame(.blue)])
-        let arrow = CursorRole(id: "com.apple.coregraphics.Arrow", name: "Arrow", clips: ["normal": red], scale: 1.3, usesNative: true)
+        let arrow = CursorRole(id: "com.apple.coregraphics.Arrow", name: "Arrow", clips: ["normal": red, "press": red], scale: 1.3)
         var alias = arrow; alias.id = "com.apple.cursor.0"
         let text = CursorRole(id: "com.apple.coregraphics.IBeam", name: "Text", clips: ["normal": red])
         var theme = GalleryTheme(name: "Mix", roles: [arrow, alias, text])
-        let source = CursorRole(id: "com.apple.cursor.19", name: "Different role", clips: ["normal": blue])
-        try ThemeLibrary.applyTemplate(source, sourceName: "Other theme", to: arrow.id, in: &theme)
+        try ThemeLibrary.addVariant(blue, name: "Other theme", for: .normal, to: arrow.id, in: &theme)
         expectEqual(theme.roles.map(\.id), [arrow.id, alias.id, text.id])
         expectEqual(theme.roles[0].scale, 1.3); expectEqual(theme.roles[0].name, "Arrow")
-        expectFalse(theme.roles[0].usesNative); expectEqual(theme.roles[1].clips, source.clips)
+        expectEqual(theme.roles[0].clip(.normal), blue)
+        expectEqual(theme.roles[0].clip(.press), red)
+        expectEqual(theme.roles[1].variants, theme.roles[0].variants)
         expectEqual(theme.roles[2], text)
+        var role = theme.roles[0]
+        let original = try require(role.variants["normal"]?.first { $0.clip == red })
+        role.selectVariant(original.id, for: .normal)
+        expectEqual(role.clips, arrow.clips)
+        for i in 2..<32 {
+            try ThemeLibrary.addVariant(blue, name: String(i), for: .normal, to: arrow.id, in: &theme)
+        }
+        expectEqual(theme.roles[0].variants["normal"]?.count, 32)
+        let full = theme
+        expectThrows(try ThemeLibrary.addVariant(red, name: "Overflow", for: .normal, to: arrow.id, in: &theme))
+        expectEqual(theme, full)
     }
     func testThemeDirectoryIndexAndTraversalRejection() throws {
         let role = CursorRole(id: "com.apple.coregraphics.Arrow", name: "Arrow", clips: ["normal": CursorClip(frames: [try ImportTests().frame(.red)])])
@@ -529,6 +751,17 @@ final class RegressionTests {
         let object = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
         expectEqual((object["images"] as! [String: Any]).count, 1)
         expectEqual(object["formatVersion"] as! Int, 2)
+
+        // An unused alternative's original frames must still pass the same
+        // import checks as the displayed artwork in either archive format.
+        var invalid = theme
+        var alternative = clip
+        alternative.originalFrames = [Data([0, 1, 2, 3])]
+        invalid.roles[0].variants["normal"] = [CursorVariant(id: "other", name: "Other", clip: alternative)]
+        for bytes in [try JSONEncoder().encode(invalid), try ThemeFiles.encoded(invalid)] {
+            try bytes.write(to: url)
+            expectThrows(try ThemeFiles.load(url))
+        }
     }
     func testUnknownDoesNotPoisonLaterKnownMatch() throws {
         let helper = ImportTests()

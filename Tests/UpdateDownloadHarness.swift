@@ -38,12 +38,18 @@ extension UpdateHarness {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("Gallery-update-check-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        func fixture(digest: String? = sha, checksums: Bool = false, size: Int? = nil, hold: Bool = false, status: Int = 200, body: Data? = nil) throws -> AppUpdateChecker {
-            let checksum = Data((sha + "  Gallery-macOS.zip\n").utf8)
+        guard let arch = GalleryUpdateArchitecture.current else { throw ThemeError.invalid("Missing host architecture") }
+        let name = arch.archiveName
+        let other = (arch == .arm64 ? GalleryUpdateArchitecture.x86_64 : .arm64).archiveName
+        func fixture(digest: String? = sha, checksums: Bool = false, size: Int? = nil, hold: Bool = false, status: Int = 200, body: Data? = nil, missing: Bool = false) throws -> AppUpdateChecker {
+            let wrong = String(repeating: "0", count: 64)
+            let checksum = Data("\(wrong)  \(other)\n\(sha)  \(name)\n".utf8)
             let base = "https://github.com/owner/Gallery/releases/download/v9.0.0/"
-            var asset: [String: Any] = ["name": "Gallery-macOS.zip", "size": size ?? archive.count, "state": "uploaded", "browser_download_url": base + "Gallery-macOS.zip"]
+            var asset: [String: Any] = ["name": name, "size": size ?? archive.count, "state": "uploaded", "browser_download_url": base + name]
             if let digest { asset["digest"] = "sha256:" + digest }
-            var assets = [asset]
+            var assets: [[String: Any]] = [["name": other, "size": archive.count, "state": "uploaded",
+                "browser_download_url": base + other, "digest": "sha256:" + wrong]]
+            if !missing { assets.append(asset) }
             if checksums { assets.append(["name": "SHA256SUMS.txt", "size": checksum.count, "state": "uploaded", "browser_download_url": base + "SHA256SUMS.txt"]) }
             let metadata = try JSONSerialization.data(withJSONObject: ["tag_name": "v9.0.0", "html_url": "https://github.com/owner/Gallery/releases/tag/v9.0.0", "draft": false, "prerelease": false, "assets": assets])
             TransferProtocol.configure(.init(metadata: metadata, archive: body ?? archive, checksums: checksum, hold: hold, status: status))
@@ -65,12 +71,20 @@ extension UpdateHarness {
             try await finish(checker)
         }
         let destination = root.appendingPathComponent("Gallery.zip")
+        let missing = try fixture(missing: true)
+        try await ready(missing, destination)
+        guard case .available(let release) = missing.state, release.package == nil,
+              case .idle = missing.downloadState else { throw ThemeError.invalid("Wrong architecture offered") }
+        try check(TransferProtocol.requests.allSatisfy { $0.url == GalleryRelease.latestAPIURL }, "Wrong archive requested")
+        try check(!FileManager.default.fileExists(atPath: destination.path), "Wrong package was saved")
+        print("PASS release page only when the host package is missing")
         let good = try fixture()
         try check(TransferProtocol.requests.isEmpty, "Downloader connected before a manual action")
         try await ready(good, destination)
         guard case .ready(let saved) = good.downloadState else { throw ThemeError.invalid("Verified package was not saved: \(String(describing: good.downloadState))") }
         try check(saved == destination && (try Data(contentsOf: destination)) == archive, "Saved package differs")
         try check(TransferProtocol.requests.count == 2, "Duplicate checks/downloads were not coalesced")
+        try check(TransferProtocol.requests.last?.url?.lastPathComponent == name, "Downloaded the wrong architecture")
         try check(TransferProtocol.requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil && $0.value(forHTTPHeaderField: "Cookie") == nil }, "Downloader sent credentials")
         print("PASS manual in-app download, exact bytes, single flight and no credentials")
 
@@ -99,8 +113,8 @@ extension UpdateHarness {
         try await ready(fallback, destination)
         guard case .ready = fallback.downloadState else { throw ThemeError.invalid("Checksum-file fallback failed") }
         try check(try Data(contentsOf: destination) == archive, "Verified replacement is incorrect")
-        try check(TransferProtocol.requests.count == 3, "Legacy checksum path did not request both assets")
-        print("PASS legacy checksum-file fallback and verified atomic replacement")
+        try check(TransferProtocol.requests.count == 3, "Checksum path did not request both assets")
+        print("PASS per-architecture checksum-file fallback and verified atomic replacement")
 
         try FileManager.default.removeItem(at: destination)
         try check(fallback.downloadedFile() == nil, "Removed package was still offered for opening")

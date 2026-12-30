@@ -2,6 +2,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 gallery_repo="$PWD"
+gallery_arch="${GALLERY_ARCH:-$(uname -m)}"
+case "$gallery_arch" in
+    arm64|x86_64) ;;
+    *) echo "Unsupported Gallery architecture: $gallery_arch" >&2; exit 1 ;;
+esac
 gallery_deps="${GALLERY_INNO_DEPS:-$PWD/.build/inno-deps}"
 mkdir -p "$gallery_deps"
 gallery_deps="$(cd "$gallery_deps" && pwd)"
@@ -36,26 +41,22 @@ fi
 if [[ ! -x "$gallery_deps/boost_1_85_0/b2" ]]; then
     (cd "$gallery_deps/boost_1_85_0"; ./bootstrap.sh --with-libraries=filesystem,program_options,iostreams,date_time,system)
 fi
-for gallery_arch in arm64 x86_64; do
-    gallery_boost_arch=arm
-    [[ "$gallery_arch" == arm64 ]] || gallery_boost_arch=x86
-    if [[ ! -f "$gallery_deps/boost_1_85_0/stage-$gallery_arch/lib/libboost_program_options.a" ]]; then
-        (cd "$gallery_deps/boost_1_85_0"; ./b2 -j"$gallery_jobs" link=static variant=release threading=multi \
-            architecture="$gallery_boost_arch" address-model=64 \
-            cxxflags="-arch $gallery_arch -mmacosx-version-min=14.0" linkflags="-arch $gallery_arch -mmacosx-version-min=14.0" \
-            --stagedir="stage-$gallery_arch" stage)
-    fi
-    # Static dependencies need no runtime search paths from the build machine.
-    "$gallery_cmake" -S "$gallery_repo/Vendor/Innoextract" -B "$gallery_repo/.build/inno-$gallery_arch" \
-        -DCMAKE_POLICY_DEFAULT_CMP0167=OLD -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_SKIP_RPATH=ON \
-        -DCMAKE_OSX_ARCHITECTURES="$gallery_arch" -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
-        -DBoost_NO_BOOST_CMAKE=ON -DBOOST_ROOT="$gallery_deps/boost_1_85_0" \
-        -DBOOST_LIBRARYDIR="$gallery_deps/boost_1_85_0/stage-$gallery_arch/lib" -DBoost_USE_STATIC_LIBS=ON \
-        -DLZMA_USE_STATIC_LIBS=ON -DLZMA_INCLUDE_DIR="$gallery_deps/xz-5.8.4/src/liblzma/api" \
-        -DLZMA_LIBRARY="$gallery_deps/lzma-5.8.4-build/liblzma.a" -DBUILD_DECRYPTION=OFF
-    "$gallery_cmake" --build "$gallery_repo/.build/inno-$gallery_arch" -j "$gallery_jobs"
-done
-lipo -create .build/inno-arm64/innoextract .build/inno-x86_64/innoextract -output .build/GalleryInno
-codesign --force --sign - .build/GalleryInno
-codesign --verify --strict --all-architectures .build/GalleryInno
+gallery_boost_arch=arm
+[[ "$gallery_arch" == arm64 ]] || gallery_boost_arch=x86
+if [[ ! -f "$gallery_deps/boost_1_85_0/stage-$gallery_arch/lib/libboost_program_options.a" ]]; then
+    (cd "$gallery_deps/boost_1_85_0"; ./b2 -j"$gallery_jobs" link=static variant=release threading=multi \
+        architecture="$gallery_boost_arch" address-model=64 \
+        cxxflags="-arch $gallery_arch -mmacosx-version-min=14.0" linkflags="-arch $gallery_arch -mmacosx-version-min=14.0" \
+        --stagedir="stage-$gallery_arch" stage)
+fi
+# Static dependencies need no runtime search paths from the build machine.
+"$gallery_cmake" -S "$gallery_repo/Vendor/Innoextract" -B "$gallery_repo/.build/inno-$gallery_arch" \
+    -DCMAKE_POLICY_DEFAULT_CMP0167=OLD -DCMAKE_BUILD_TYPE=MinSizeRel \
+    -DCMAKE_EXE_LINKER_FLAGS_MINSIZEREL="-Wl,-dead_strip" \
+    -DCMAKE_SKIP_RPATH=ON \
+    -DCMAKE_OSX_ARCHITECTURES="$gallery_arch" -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+    -DBoost_NO_BOOST_CMAKE=ON -DBOOST_ROOT="$gallery_deps/boost_1_85_0" \
+    -DBOOST_LIBRARYDIR="$gallery_deps/boost_1_85_0/stage-$gallery_arch/lib" -DBoost_USE_STATIC_LIBS=ON \
+    -DLZMA_USE_STATIC_LIBS=ON -DLZMA_INCLUDE_DIR="$gallery_deps/xz-5.8.4/src/liblzma/api" \
+    -DLZMA_LIBRARY="$gallery_deps/lzma-5.8.4-build/liblzma.a" -DBUILD_DECRYPTION=OFF
+"$gallery_cmake" --build "$gallery_repo/.build/inno-$gallery_arch" -j "$gallery_jobs"

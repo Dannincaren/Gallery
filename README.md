@@ -7,7 +7,7 @@
   <p>
     <a href="https://github.com/Dannincaren/Gallery/releases/latest"><img src="https://img.shields.io/github/v/release/Dannincaren/Gallery?style=flat-square&label=release" alt="最新版本"></a>
     <img src="https://img.shields.io/badge/macOS-14%2B-555?style=flat-square" alt="macOS 14 及以上">
-    <img src="https://img.shields.io/badge/Apple_Silicon_%26_Intel-Universal-555?style=flat-square" alt="Apple 芯片与 Intel 通用应用">
+    <img src="https://img.shields.io/badge/Apple_Silicon_%26_Intel-arm64_%7C_x86__64-555?style=flat-square" alt="Apple 芯片与 Intel 独立安装包">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-noncommercial-76634c?style=flat-square" alt="非商业许可"></a>
   </p>
   <p><a href="https://github.com/Dannincaren/Gallery/releases/latest"><b>下载最新版</b></a> · <a href="#quick-start">快速开始</a> · <a href="https://github.com/Dannincaren/Gallery/issues/new/choose">反馈问题</a></p>
@@ -18,7 +18,10 @@ Gallery 是基于 [Mousecape](https://github.com/alexzielenski/Mousecape) 扩展
 <a id="quick-start"></a>
 ## 快速开始
 
-1. **安装**：从 [Releases](https://github.com/Dannincaren/Gallery/releases/latest) 下载 `Gallery-macOS.zip`，解压后将 `Gallery.app` 放入「应用程序」。需要 macOS 14 或更新版本，支持 Apple 芯片与 Intel。
+1. **安装**　从 [发行页面](https://github.com/Dannincaren/Gallery/releases/latest) 下载适合这台 Mac 的版本。Apple 芯片选 `Gallery-macOS-arm64.zip`，Intel 处理器选 `Gallery-macOS-x86_64.zip`。解压后将 `Gallery.app` 放入「应用程序」。需要 macOS 14 或更新版本。
+
+   **从 1.1.x 或更早版本升级**　请打开发行页面手动选包。1.1.0 可点「版本说明」进入。先停用主题并退出 Gallery，再替换应用。自 1.2.0 起，设置中的下载会自动匹配芯片。
+
 2. **导入**：点击右上角 **＋** 选择文件或文件夹，也可以拖入窗口。首次打开导入界面会显示完整说明，以后可点击旁边的 **ⓘ** 查看。含多套素材时先勾选需要的套装和版本，按需点预览。
 3. **使用**：单击卡片选中主题，点右上角 **▶** 开始使用。再次点击已选中或正在使用的卡片进入编辑；点 **⏸** 停用并恢复。关闭窗口后仍可从菜单栏控制。
 
@@ -32,11 +35,11 @@ Gallery 是基于 [Mousecape](https://github.com/alexzielenski/Mousecape) 扩展
 | --- | --- |
 | 动画 | 常态循环、待机、按下、按住、松手；有按住素材就持续播放到松手，各角色可单独设置待机等待时间 |
 | 可视化编辑 | 点选或输入热点，调整尺寸、帧时长，复制／替换／追加／移动／删除当前帧，预览完整动画 |
-| 自定义映射 | 图形连线绑定 46 个详细 macOS 角色；同一素材分配给多个角色后独立编辑，支持撤回与恢复导入分配 |
+| 自定义映射 | 按素材为 46 个 macOS 光标配对，同组光标共用大小、热点和动画。支持搜索、撤回、重做和恢复默认设置 |
 | 大小与外观 | 每个主题独立的整体大小和每个角色独立大小，设置范围 25%–300%，并受实际图像尺寸边界约束；可选抗锯齿与柔和阴影，每个主题可独立启用像素风格覆盖平滑 |
 | 主题橱窗 | 静态封面、自选封面帧、搜索、拖动排序、重命名、导出、整套移入废纸篓 |
-| 角色混搭 | 单个角色选用其他主题的素材，或保留原生光标；一个角色的多套素材可自由切换 |
-| 日常使用 | 登录自启动、启动后自动应用、启用时隐藏 Dock 图标、甩动放大、按应用暂停交互动画；设置中可退出应用和检查更新 |
+| 角色混搭 | 在「添加其他版本」中从文件或其他主题添加素材，随时可切回旧版本。未配对的光标沿用系统默认 |
+| 日常使用 | 登录自启动、启动后自动启用上次使用的主题、启用时隐藏 Dock 图标、甩动放大、按应用暂停交互动画；设置中可退出应用和检查更新 |
 
 包括正常、帮助、链接、后台运行、忙、精准／文本选择、移动和各方向调整等角色。Windows 专有角色也会保留为可编辑素材；实际显示哪些角色由 macOS 和前台应用决定。
 
@@ -51,7 +54,7 @@ Gallery 是基于 [Mousecape](https://github.com/alexzielenski/Mousecape) 扩展
 | 文件夹 / `.inf` | 读取 CUR／ANI 及配套安装配置；含多个配置套装时分别选择导入 |
 | `.zip` | 常用压缩、ZIP64、Unicode 和常见旧式中文文件名；只展开需要的内容 |
 | `.exe` | 支持的 .NET 资源、.NET 单文件、Inno Setup 和 ZIP 自解压安装包 |
-| 编辑器内导入 | PNG 帧序列、GIF、CUR 和 ANI，可追加或替换动画 |
+| 编辑器内导入 | PNG 帧序列、GIF、CUR 和 ANI，可追加帧、添加素材版本或新角色 |
 
 外层 ZIP／EXE 上限 **2 GB**；单个光标文件 40 MB、通常每套展开素材 80 MB，素材数量和图像尺寸另有限制。多版本素材先选择再导入，每套分别加入橱窗。其他封装、加密包、下载入口或损坏文件可能无法直接读取，可改用解压后的 CUR／ANI 文件夹。完整格式与边界见[兼容说明](Documentation/COMPATIBILITY.md)。
 
@@ -59,7 +62,7 @@ Gallery 是基于 [Mousecape](https://github.com/alexzielenski/Mousecape) 扩展
 
 - **输入监控**用于只读鼠标事件监听。Gallery 不记录键盘、不拦截点击，不要求辅助功能权限。不开启时使用备用鼠标事件与计数路径，部分应用中的响应可能不同。
 - **主题留在本机**。应用不上传导入的光标素材，也不需要在线主题服务。
-- **更新仅在点击时联网**。通过 GitHub 的公开发行信息查找正式版本，不发送主题素材或账号凭据；可在设置中直接下载安装包，查看进度或取消。校验完成后打开安装包并替换应用。
+- **更新仅在点击时联网**。通过 GitHub 公开发行信息匹配本机芯片，不发送主题素材或账号凭据。可在设置中下载、查看进度或取消。没有可验证的匹配包时，可打开发行页面手动选择。
 - **启用前备份，停用时恢复**。正常停止或退出会恢复原光标；崩溃或强退后，重新打开 Gallery 并使用恢复操作。避免同时运行其他自动重应用光标的软件。
 - **兼容性边界**：应用使用私有 macOS 光标接口。部分应用自绘光标、系统安全界面可能保留原生指针，系统更新也可能影响兼容性。
 
@@ -77,7 +80,7 @@ Gallery 是基于 [Mousecape](https://github.com/alexzielenski/Mousecape) 扩展
 <details>
 <summary>为什么不能编辑某个主题，或预览按钮不可用？</summary>
 
-正在使用的主题需要先停用，才能编辑素材或播放编辑器预览。其他主题仍可编辑。整体和角色大小可以在使用时调整。隐藏、失焦或打开设置时，动画预览会暂停以减少消耗。
+暂停正在使用的主题后，即可调整主题和角色大小、编辑素材或播放编辑器预览。其他主题仍可编辑。隐藏、失焦或打开设置时，动画预览会暂停以减少消耗。
 
 </details>
 
@@ -112,18 +115,18 @@ bash Scripts/check.sh
 bash Scripts/localization-check.sh
 bash Scripts/update-check.sh
 bash Scripts/import-preview-check.sh
-GALLERY_UNIVERSAL=1 bash Scripts/build.sh
+bash Scripts/build-release.sh
 ```
 
-产物为 `dist/Gallery.app` 和 `dist/Gallery-macOS.zip`，调试符号单独保留在 `dist/Symbols`。默认核心检查和语言检查不更改系统光标；需要界面会话和恢复记录的系统检查须单独运行。
+`dist` 中包含两个架构的 ZIP 和 `SHA256SUMS.txt`。应用和调试符号分别放在 `dist/arm64` 与 `dist/x86_64` 下。单独构建本机版本可运行 `bash Scripts/build.sh`。默认核心检查和语言检查不更改系统光标。
 
 无需打开编辑器，也可以转换支持的 Windows 光标包：
 
 ```sh
-./dist/Gallery.app/Contents/MacOS/Gallery --convert-windows /path/to/cursors.exe /path/to/theme.gallery
+./dist/$(uname -m)/Gallery.app/Contents/MacOS/Gallery --convert-windows /path/to/cursors.exe /path/to/theme.gallery
 ```
 
-欢迎用中文或英文[报告问题、提出建议](https://github.com/Dannincaren/Gallery/issues/new/choose)或提交改进。请提供应用和系统版本、复现步骤，避免上传私人资料或无权分发的素材。开发规范见[贡献说明](CONTRIBUTING.md)，检查入口见[测试说明](Documentation/TESTING.md)，本版变化见[1.1.0 发布说明](Documentation/RELEASE-1.1.0.md)。安全问题请使用[私密报告渠道](SECURITY.md)，加固范围见[安全审查](Documentation/SECURITY-1.1.0.md)。
+欢迎用中文或英文[报告问题、提出建议](https://github.com/Dannincaren/Gallery/issues/new/choose)或提交改进。请提供应用和系统版本、复现步骤，避免上传私人资料或无权分发的素材。开发规范见[贡献说明](CONTRIBUTING.md)，检查入口见[测试说明](Documentation/TESTING.md)，本版变化见[1.2.0 发布说明](Documentation/RELEASE-1.2.0.md)。安全问题请使用[私密报告渠道](SECURITY.md)，加固范围见[安全审查](Documentation/SECURITY-1.1.0.md)。
 
 ## 许可与致谢
 

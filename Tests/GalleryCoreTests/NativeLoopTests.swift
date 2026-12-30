@@ -21,14 +21,14 @@ final class NativeLoopTests {
     }
     func testEligibilityKeepsOneShotAndResizePathsSeparate() {
         for motion in Motion.allCases {
-            for count in [2, 24, 25, 72, 240] {
+            for count in [2, 24, 25, 72, 240, 480] {
                 expectEqual(NativeLoopWindow.eligible(count: count, motion: motion, resize: false, expanded: true), motion.loops && (motion != .idle || count <= 24))
                 expectEqual(NativeLoopWindow.eligible(count: count, motion: motion, resize: false, expanded: false), motion == .normal && count <= 24)
                 expectFalse(NativeLoopWindow.eligible(count: count, motion: motion, resize: true, expanded: true))
             }
         }
         expectFalse(NativeLoopWindow.eligible(count: 1, motion: .idle, resize: false, expanded: true))
-        expectFalse(NativeLoopWindow.eligible(count: 241, motion: .hold, resize: false, expanded: true))
+        expectFalse(NativeLoopWindow.eligible(count: CursorClip.maximumFrames + 1, motion: .hold, resize: false, expanded: true))
     }
     func testShortLoopsKeepTheEntireRotatedCycle() {
         for count in 2...24 {
@@ -40,7 +40,7 @@ final class NativeLoopTests {
         }
     }
     func testLongWindowsPreserveEverySourceFrameAcrossWraps() {
-        for count in [25, 29, 48, 72, 127, 240] {
+        for count in [25, 29, 48, 72, 127, 240, 480] {
             var step = 7
             var visible: [Int] = []
             for _ in 0..<100 {

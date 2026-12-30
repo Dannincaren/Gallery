@@ -10,7 +10,11 @@ let package = Package(
         .target(name: "GalleryNative", publicHeadersPath: "include", cSettings: [.unsafeFlags(["-fobjc-arc"])], linkerSettings: [
             .linkedFramework("AppKit"), .linkedFramework("ApplicationServices")
         ]),
-        .executableTarget(name: "GalleryApp", dependencies: ["GalleryCore", "GalleryNative"]),
+        // Limit specialization of SwiftUI view trees in the shipped executable.
+        // Keep the bitmap, matching and import algorithms in GalleryCore at -O.
+        .executableTarget(name: "GalleryApp", dependencies: ["GalleryCore", "GalleryNative"],
+            swiftSettings: [.unsafeFlags(["-Osize"], .when(configuration: .release))],
+            linkerSettings: [.unsafeFlags(["-Xlinker", "-dead_strip"], .when(configuration: .release))]),
         .executableTarget(name: "GalleryChecks", dependencies: ["GalleryCore"], path: "Tests/GalleryCoreTests")
     ]
 )

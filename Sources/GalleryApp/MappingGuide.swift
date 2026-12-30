@@ -18,21 +18,21 @@ struct MappingGuideSheet: View {
             VStack(alignment: .leading, spacing: 16) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {
-                        action("01", L("连接素材"), L("点一侧橱窗，再点另一侧。"),
-                               L("一次完成连接并高亮对应连线。橱窗选择会自动清空，无需再点一次。"))
-                        action("02", L("选择与解除"), L("单击选线，快速双击解除。"),
-                               L("再次单击连线取消高亮；点击空白处清空连线和橱窗的选择。"))
-                        action("03", L("版本与撤回"), L("点省略号选版本，点右上角撤回。"),
-                               L("版本面板中点「选用此版本」确认。右上角的恢复按钮可恢复导入对应关系，该操作也能撤回。"))
+                        action("01", L("选择素材"), L("点按卡片或下方的小图标。"),
+                               L("已选光标排在列表开头。按 ⌘F 可搜索名称、用途或拼音。"))
+                        action("02", L("调整配对"), L("点按光标即可选中，再点一次取消。"),
+                               L("蓝色文字标明当前配对的素材。选中后，光标会从原分组移到这里。"))
+                        action("03", L("撤回与恢复"), L("按 ⌘Z 撤回，按 ⇧⌘Z 重做。"),
+                               L("恢复默认设置只恢复导入时的配对。此操作可以撤回，已删除的素材无法找回。"))
                         action("04", L("保存更改"), L("点右上角「保存」完成。"),
                                L("有未配对角色时先确认使用系统光标，再单独选择是否删除未用素材。确认列表可在窗口内滚动。"))
                         Divider().padding(.vertical, 2)
                         VStack(alignment: .leading, spacing: 10) {
                             Text(L("补充说明")).font(.headline)
-                            note(L("左侧为 macOS 原生角色的固定预览，不随正在使用的主题改变；右侧为主题保留的素材。名称采用系统接口名或真实标识符，并附功能说明；未公开槽位的用途可能未确认。反色 I 型槽的系统原图为红色方块，不代表日常文本光标的外观。"))
-                            note(L("右侧预览忽略主题整体及角色的自定义缩放，保留动画帧与播放节奏。各素材自动适应预览区域，相差不超过 2% 的倍率统一取较小值。实际使用大小仍以主题与角色设置为准。"))
-                            note(L("同一素材可分配给多个原生角色，保存后各目标的大小、热点与动画独立。布局变化时视图会跟随左侧角色；手动滚动可中断跟随。"))
-                            note(L("删除只清理当前主题在 Gallery 内的未用素材，不改动原始安装包或其他主题。已经删除的素材不能通过恢复按钮找回；放弃未保存的映射不会更改主题。"))
+                            note(L("同一素材下的光标共用主题角色的大小、热点、动画和版本。请在主题侧栏中调整。"))
+                            note(L("旧主题中同一素材的设置如有差异，保存映射时沿用侧栏默认显示的角色设置。"))
+                            note(L("预览会自动适应卡片。反色 I 型光标的系统原图是红色方块。"))
+                            note(L("删除只影响当前主题的本地副本，原始安装包和其他主题不受影响。"))
                         }.padding(.bottom, 4)
                     }.padding(.trailing, 10).padding(.vertical, 2)
                 }
@@ -40,7 +40,7 @@ struct MappingGuideSheet: View {
                 HStack(spacing: 12) {
                     Text(L("以后可通过标题旁的 ⓘ 再次查看。")).font(.caption).foregroundStyle(.secondary)
                     Spacer(minLength: 0)
-                    Button(L("知道了")) { dismiss() }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+                    Button(L("知道了")) { dismiss() }.buttonStyle(PromptButtonStyle(tint: .blue)).keyboardShortcut(.defaultAction)
                 }
             }.padding(26)
         }.frame(width: 730, height: 660)

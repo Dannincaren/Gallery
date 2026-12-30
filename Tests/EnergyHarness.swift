@@ -15,6 +15,105 @@ import GalleryNative
     static func main() {
         do { try run() } catch { print("FAIL", error.localizedDescription); exit(1) }
     }
+    static func checkClickFeedback(_ pictures: [Data]) throws {
+        let role = "com.apple.coregraphics.IBeam", tick = 1.0 / 60
+        let fade = try [0, 2, 6, 24].map { value -> Data in
+            let context = CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 128,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            context.setFillColor(gray: CGFloat(value) / 255, alpha: 1)
+            context.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+            return try CursorImages.png(context.makeImage()!)
+        }
+        let clips = try PreparedCursors(roles: [CursorRole(id: role, name: "Click", clips: [
+            "normal": clip([fade[0]]), "press": clip(fade + [pictures[1], pictures[2]], duration: tick),
+            "hold": clip([pictures[2]]), "release": clip([pictures[2], pictures[3], fade[0]], duration: tick)
+        ])])
+        let renderer = SystemCursorRenderer(); renderer.testUnselectedLoops = true
+        defer { renderer.stop(restoring: nil) }
+        try check(!renderer.fastClickFeedback, "Click feedback should be opt-in")
+        renderer.fastClickFeedback = true
+        let slow = try PreparedCursors(roles: [CursorRole(id: role, name: "Slow", clips: [
+            "press": clip([pictures[0], pictures[1]], duration: 1.0 / 30),
+            "release": clip([pictures[0], pictures[0], pictures[1]], duration: 1.0 / 30)
+        ])])
+        try check(slow.clip(role: role, motion: .press)?.feedbackIndex == 1 &&
+                  slow.clip(role: role, motion: .release)?.feedbackIndex == 0, "30 fps pose detection changed")
+        let normal = clips.clip(role: role, motion: .normal)!
+        renderer.configureNativeNormals([role: try CursorImages.capeDictionary(normal.clip)])
+        func show(_ motion: Motion, _ start: Double, elapsed: Double = 0) -> Data? {
+            renderer.present(clips.clip(role: role, motion: motion)!, role: role, motion: motion, scale: 1,
+                             started: start, now: start + elapsed, synchronizeRegistration: true)
+            return renderer.displayedFrame
+        }
+        renderer.passThrough(normal, role: role, scale: 1)
+        try check(show(.press, 100) == fade[3], "The press repeated an already visible pose or a faint opening")
+        try check(abs((renderer.nextFrameDeadline ?? 0) - (100 + tick)) < 0.00001, "The next feedback frame lost its cadence")
+        renderer.fastClickFeedback = false
+        try check(show(.press, 100, elapsed: 0.005) == fade[3], "Changing the preference rewound a running press")
+        try check(show(.press, 100, elapsed: 0.018) == pictures[1], "Press cadence changed after the opening")
+        _ = show(.hold, 101)
+        try check(show(.release, 102) == pictures[2], "Disabled release skipped its opening")
+        renderer.passThrough(normal, role: role, scale: 1)
+        try check(show(.press, 103) == fade[0], "Disabled feedback changed the first press frame")
+        renderer.fastClickFeedback = true
+        try check(show(.release, 104) == pictures[2], "A quick release skipped a distinct first frame")
+        _ = show(.hold, 105)
+        try check(show(.release, 106) == pictures[3], "Release after a hold repeated the hold pose")
+        renderer.passThrough(normal, role: role, scale: 1.5)
+        try check(show(.press, 107) == fade[0], "Different geometry was treated as the same image")
+        renderer.passThrough(normal, role: role, scale: 1)
+        try check(show(.press, 108, elapsed: 0.070) == pictures[1], "A late input was advanced twice")
+        print("PASS click feedback, original timing on opt-out, phase continuity, geometry and late input")
+    }
+    static func checkLoopSelection(_ pictures: [Data]) throws {
+        let id = "com.apple.coregraphics.Arrow"
+        let renderer = SystemCursorRenderer()
+        renderer.testUnselectedLoops = true
+        renderer.fastClickFeedback = false
+        defer { renderer.stop(restoring: nil) }
+        var once = clip(Array(pictures.prefix(3))), repeating = once
+        once.loopOverride = false
+        repeating.loopOverride = true
+        let role = CursorRole(id: id, name: "Loops", clips: ["normal": once, "hold": once, "press": repeating, "release": repeating])
+        let prepared = try PreparedCursors(roles: [role])
+        renderer.configureNativeNormals([id: try CursorImages.capeDictionary(once)])
+        for motion in [Motion.normal, .hold, .press, .release] {
+            let frames = prepared.clip(role: id, motion: motion)!
+            renderer.present(frames, role: id, motion: motion, scale: 1, started: 100, now: 100.16, synchronizeRegistration: true)
+            let loops = motion == .release || motion == .press
+            try check(renderer.displayedFrame == pictures[loops ? 0 : 2], "Wrong frame after one cycle in " + motion.rawValue)
+            try check((renderer.nextFrameDeadline != nil) == loops, "Incorrect frame timer after one cycle")
+        }
+        print("PASS one-shot normal and hold end on their last image, press and release can loop")
+    }
+    static func checkWindowResize(_ pictures: [Data]) throws {
+        let arrow = "com.apple.coregraphics.Arrow"
+        let ids = [arrow] + [33, 34, 35, 28, 32, 29, 30, 37].map { "com.apple.cursor.\($0)" }
+        for native in [false, true] {
+            let roles = ids.enumerated().map { index, id in
+                CursorRole(id: id, name: id, clips: ["normal": clip([pictures[index], pictures[index + 10]])],
+                           usesNative: native && id != arrow)
+            }
+            let runtime = CursorRuntime()
+            runtime.testBeginUnregistered(GalleryTheme(name: "Window resize", roles: roles))
+            defer { runtime.testEndUnregistered() }
+            try runtime.testPrepareUnselectedPlayback()
+            runtime.testIdentify([arrow])
+            let before = runtime.testSubmissions
+            for id in ids.dropFirst() {
+                runtime.testIdentify([id], applied: native ? [] : [id])
+                runtime.injectObserved(.mouseMoved)
+                runtime.testSceneTick()
+                try check(runtime.testRole == id && runtime.testFrameDeadline == nil && runtime.testSubmissions == before,
+                          "Foreground lost ownership of a resize cursor: \(id)")
+                try check(runtime.renderedFrame == (native ? nil : roles.first { $0.id == id }?.clip(.normal)?.frames.first),
+                          "Native passthrough or registered resize image changed: \(id)")
+            }
+            runtime.testIdentify([arrow])
+            try check(runtime.testRole == arrow && runtime.testSubmissions > before, "Arrow failed to resume after resize")
+        }
+        print("PASS native and registered window resize directions yield to the foreground and resume the arrow")
+    }
     static func run() throws {
         setbuf(stdout, nil)
         _ = NSApplication.shared; NSApp.setActivationPolicy(.prohibited); NSApp.finishLaunching()
@@ -66,6 +165,9 @@ import GalleryNative
             return try CursorImages.png(context.makeImage()!)
         }
         try check(Set(pictures).count == 240, "Synthetic frames are not distinct")
+        try checkClickFeedback(pictures)
+        try checkLoopSelection(pictures)
+        try checkWindowResize(pictures)
         let roles = [
             CursorRole(id: "a", name: "A", clips: ["idle": clip(pictures), "release": clip([pictures[4], pictures[5], pictures[6], pictures[0]])]),
             CursorRole(id: "b", name: "B", clips: ["release": clip(Array(repeating: pictures[0], count: 8))]),
@@ -95,6 +197,13 @@ import GalleryNative
         try check(renderer.testNativeFrameBytes <= CursorFrameCacheBudget.maximumBytes, "Frame cache exceeded its hard byte limit")
         print("PASS 240-frame loop: coldMisses=\(coldMisses), warmMisses=\(warmMisses), bytes=\(renderer.testNativeFrameBytes), coldMs=\(coldTime * 1000), twoWarmLoopsMs=\(warmTime * 1000)")
 
+        let doubled = PreparedClip(clip: clip(pictures + pictures), frames: long.frames + long.frames, motion: .idle)
+        let priorBytes = renderer.testNativeFrameBytes
+        for index in doubled.frames.indices {
+            try check(try renderer.testPrepareFrame(doubled, index: index, role: "a", motion: .idle, scale: 1.9), "Copied frame regenerated")
+        }
+        try check(renderer.testNativeFrameBytes == priorBytes, "Copies added raster memory")
+        print("PASS 480 frame positions share the original 240 raster images with no cache growth")
         renderer.warmInteraction(prepared.clip(role: "spare", motion: .press)!, role: "spare", motion: .press, scale: 1.9, limit: 64)
         for index in long.frames.indices {
             try check(try renderer.testPrepareFrame(long, index: index, role: "a", motion: .idle, scale: 1.9), "Inactive warm-up evicted the active loop")
@@ -129,7 +238,10 @@ import GalleryNative
         _ = try warmer.testPrepareFrame(press, index: 0, role: "spare", motion: .press, scale: 1.9)
         let coldMs = (ProcessInfo.processInfo.systemUptime - firstCold) * 1000
         let mainBuilds = warmer.testMainFrameBuilds
-        warmer.warmInteractions([(.press, press)], role: "spare", scale: 1.9)
+        warmer.warmInteractions(prepared, role: "spare", scale: 1.9)
+        let warmup = warmer.testWarmupRevision
+        for _ in 0..<120 { warmer.warmInteractions(prepared, role: "spare", scale: 1.9) }
+        try check(warmer.testWarmupRevision == warmup, "Unchanged playback requeued click preparation")
         let warmDeadline = ProcessInfo.processInfo.systemUptime + 8
         while warmer.testBackgroundFrameBuilds < press.frames.count - 1 && ProcessInfo.processInfo.systemUptime < warmDeadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.005))
@@ -142,15 +254,24 @@ import GalleryNative
         try check(warmer.testMainFrameBuilds == mainBuilds, "Background preparation still rasterized on input/main")
         try check(warmer.testNativeFrameBytes <= CursorFrameCacheBudget.maximumBytes, "Interaction warming exceeded memory budget")
         let beforeCancel = warmer.testNativeFrameCount
-        warmer.warmInteractions([(.press, press)], role: "spare", scale: 0.7)
+        warmer.warmInteractions(prepared, role: "spare", scale: 0.7)
         warmer.cancelInteractionWarmup()
         RunLoop.main.run(until: Date().addingTimeInterval(0.08))
         try check(warmer.testNativeFrameCount == beforeCancel, "Cancelled role warm-up installed unused frames")
-        warmer.warmInteractions([(.press, press)], role: "spare", scale: 0.8)
+        warmer.warmInteractions(prepared, role: "spare", scale: 0.8)
         warmer.stop(restoring: nil)
         RunLoop.main.run(until: Date().addingTimeInterval(0.08))
         try check(warmer.testNativeFrameCount == 0, "Late background frame survived stop")
         print("PASS interaction worker prepares every frame; zero subsequent main raster builds; bounded memory/stop invalidation. coldFrameMs=\(coldMs), 64WarmLookupsMs=\(warmMs)")
+
+        let resource = try CursorImages.capeDictionary(clip([pictures[2]]))
+        var shifted = resource
+        shifted["HotSpotX"] = 24
+        var aliasMatcher = CursorMatcher()
+        CursorResourceKey.index(["a":resource, "b":resource, "c":shifted], in:&aliasMatcher)
+        try check(aliasMatcher.matchCurrent(resource) == ["a","b"] && aliasMatcher.matchCurrent(shifted) == ["c"],
+            "Shared registrations combined or lost distinct hotspots")
+        print("PASS repeated playback keeps warmup jobs and aliases retain hotspot identity")
 
         let streaming = SystemCursorRenderer(); streaming.testUnselectedLoops = true; streaming.testRasterScale = 2
         let arrowID = "com.apple.coregraphics.Arrow"
@@ -197,6 +318,37 @@ import GalleryNative
         renderer.configureNativeNormals([:])
         print("PASS identical artwork keeps detailed native playback groups independent")
 
+        for hasHold in [true, false] {
+            let arrow = "com.apple.coregraphics.Arrow"
+            let click = clip([pictures[1], pictures[2]], duration: 0.05)
+            var clips = ["idle": click, "press": click, "release": click]
+            if hasHold { clips["hold"] = clip([pictures[0]]) }
+            let native = CursorRuntime()
+            native.testBeginUnregistered(GalleryTheme(name: "Native resting", roles: [
+                CursorRole(id: arrow, name: "Pointer", clips: clips)]))
+            defer { native.testEndUnregistered() }
+            try native.testPrepareUnselectedPlayback()
+            native.testStartIdle()
+            try check(native.testMotion == .idle, "Native resting skipped idle")
+            native.testPhysicalDown = true
+            native.injectObserved(.leftMouseDown)
+            try check(native.testMotion == .press, "Native resting skipped press")
+            native.testPhysicalDown = false
+            native.injectObserved(.leftMouseUp)
+            if !hasHold {
+                // A combined click plays press through its end before release.
+                try check(native.testMotion == .press, "Combined click was truncated")
+                Thread.sleep(forTimeInterval: 0.115)
+                native.testSceneTick()
+            }
+            try check(native.testMotion == .release, "Native resting skipped release")
+            let phases = (native.testStats["renders"] as? [[String: Any]])?.compactMap { $0["phase"] as? String } ?? []
+            try check(phases == ["idle", "press", "release"], "Unexpected render sequence for native resting: \(phases)")
+            Thread.sleep(forTimeInterval: 0.115)
+            native.testSceneTick()
+            try check(native.testMotion == .normal && native.testFrameDeadline == nil, "Interaction did not return to native")
+            print("PASS native resting retains idle, press and release without registering a normal, split: \(hasHold)")
+        }
         for count in [2, 48] {
             let arrow = "com.apple.coregraphics.Arrow", text = "com.apple.coregraphics.IBeam"
             let still = clip([pictures[0]])
@@ -283,6 +435,12 @@ import GalleryNative
         runtime.testIdentify(["com.apple.coregraphics.IBeam"])
         try check(runtime.testRenderCalls > beforeRole && runtime.testMotion == .normal, "Role changes were coalesced or inherited release")
         print("PASS 1000 shake movements share one timer; button edges and role changes still render immediately")
+        runtime.testSuspend(true)
+        runtime.testSceneTick()
+        try check(!runtime.testHasScheduledWork, "A suspended runtime still schedules work")
+        runtime.testSuspend(false)
+        try check(runtime.testHasScheduledWork, "The runtime did not resume scheduling")
+        print("PASS suspend cancels scheduled work and resume restarts it")
         var rootChanges = 0, labelChanges = 0
         let rootSubscription = runtime.objectWillChange.sink { rootChanges += 1 }
         let labelSubscription = runtime.statusDisplay.objectWillChange.sink { labelChanges += 1 }
@@ -303,6 +461,7 @@ import GalleryNative
         let overlay = WaitCursorOverlay(io: io), waitID = "com.apple.coregraphics.Wait"
         let overlayRuntime = CursorRuntime(waitOverlay: overlay)
         var busyTheme = theme
+        busyTheme.pointerScale = 1.25
         busyTheme.roles.append(CursorRole(id: waitID, name: "Wait", clips: ["normal": click, "press": click, "release": click]))
         overlayRuntime.testBeginUnregistered(busyTheme)
         try overlayRuntime.testAttachWait(waitID, query: { _ in busy })
@@ -310,8 +469,7 @@ import GalleryNative
         try check(overlay.active && overlayRuntime.testRole == waitID && hidden == 1, "Busy signal did not hand over the actual runtime role")
         overlayRuntime.testPhysicalDown = true; overlayRuntime.injectObserved(.leftMouseDown)
         try check(overlayRuntime.testMotion == .press, "Busy overlay lost its independent click phase")
-        overlayRuntime.setScale(1.25)
-        try check(overlay.testGeometry?.width == 40, "Busy overlay ignores the live theme size")
+        try check(overlay.testGeometry?.width == 40, "Busy overlay ignores the size at activation")
         overlay.pointerChanged(window: 0)
         overlayRuntime.testIdentify(["com.apple.coregraphics.Arrow"])
         overlayRuntime.testPhysicalDown = false; overlayRuntime.injectObserved(.leftMouseUp)
@@ -321,6 +479,6 @@ import GalleryNative
         try check(!overlay.active && hidden == 1, "Recovered app was hidden again")
         overlayRuntime.testEndUnregistered()
         try check(shown == hidden && !overlay.testHasWatchdog, "Runtime stop retained an overlay hide or timer")
-        print("PASS busy runtime handover, click isolation, live size, window exit, recovery and stop; native hide/show are spies")
+        print("PASS busy runtime handover, click isolation, size at activation, window exit, recovery and stop; native hide/show are spies")
     }
 }

@@ -13,13 +13,13 @@ import GalleryCore
     var hasRecovery = false
     private(set) var starts: [String] = []
     private(set) var shakeEnabled = false
+    private(set) var fastClickFeedback = false
     var diagnostics: String { status }
     func start(_ theme: GalleryTheme) { starts.append(theme.name); enabled = true }
     @discardableResult func stop() -> Bool { enabled = false; return true }
     func recover() {}
     func requestInputAccess() {}
     func setShakeEnabled(_ value: Bool) { shakeEnabled = value }
-    func setScale(_ value: Double) {}
-    func setRoleScale(_ value: Double, for identifier: String) {}
+    func setFastClickFeedback(_ value: Bool) { fastClickFeedback = value }
     func setRoleIdleDelay(_ value: Double?, for identifier: String) {}
 }

@@ -82,10 +82,8 @@ actor MappingFrameCache {
     private var canvasOrder: [CanvasKey] = []
     private var pendingCanvases: [CanvasKey: Task<CGRect?, Never>] = [:]
     func material(_ clip: CursorClip, appearance: CursorAppearance, available: CGSize) async -> MappingMaterialPresentation? {
-        guard let bounds = await canvas(clip, appearance: appearance), let first = clip.frames.first else { return nil }
-        var still = clip; still.frames = [first]
-        var renderer = CursorAppearanceRenderer(appearance)
-        guard let rendered = try? renderer.render(still) else { return nil }
+        guard let bounds = await canvas(clip, appearance: appearance) else { return nil }
+        let rendered = appearance.geometry(of: clip)
         let canvas = CGSize(width: rendered.width, height: rendered.height)
         let factor = min(max(0, available.width - 12) / (canvas.width * bounds.width),
                          max(0, available.height - 12) / (canvas.height * bounds.height))
@@ -119,9 +117,11 @@ actor MappingFrameCache {
     }
     private func computeCanvas(_ clip: CursorClip, appearance: CursorAppearance) async -> CGRect? {
         var union = CGRect.null
+        var visited = Set<Data>()
         for (index, data) in clip.frames.enumerated() {
             guard !Task.isCancelled else { return nil }
-            if let raster = image(data, clip: clip, appearance: appearance), let bounds = MappingVisiblePixels.bounds(raster) {
+            // Repeated poses affect timing but cannot extend the canvas.
+            if visited.insert(data).inserted, let raster = image(data, clip: clip, appearance: appearance), let bounds = MappingVisiblePixels.bounds(raster) {
                 union = union.union(CGRect(x: bounds.minX / Double(raster.width), y: bounds.minY / Double(raster.height),
                     width: bounds.width / Double(raster.width), height: bounds.height / Double(raster.height)))
             }
@@ -134,13 +134,15 @@ actor MappingFrameCache {
         guard !Task.isCancelled else { return nil }
         let key = Key(data: data, width: clip.width, height: clip.height, smooth: appearance.effectiveSmoothEdges, shadow: appearance.shadow)
         if let image = images[key] {
-            order.removeAll { $0 == key }; order.append(key); return image
+            if order.last != key, let previous = order.lastIndex(of: key) {
+                order.remove(at: previous)
+                order.append(key)
+            }
+            return image
         }
         return autoreleasepool {
-            var single = clip; single.frames = [data]
-            var renderer = CursorAppearanceRenderer(appearance)
-            guard let rendered = try? renderer.render(single), let png = rendered.frames.first,
-                  let original = try? CursorImages.bitmap(png) else { return nil }
+            let renderer = CursorAppearanceRenderer(appearance)
+            guard let original = try? renderer.preview(data, clip: clip) else { return nil }
             let raster: CGImage
             if max(original.width, original.height) > 256 {
                 let factor = 256.0 / Double(max(original.width, original.height))

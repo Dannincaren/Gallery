@@ -28,7 +28,13 @@ struct ThemeGallery<Actions: View>: View {
         return query.isEmpty ? rows : rows.filter { $0.localizedName.localizedStandardContains(query) }
     }
     var body: some View {
-        ScrollView {
+        GeometryReader { viewport in
+            gallery(minHeight: viewport.size.height)
+        }
+    }
+    private func gallery(minHeight: CGFloat) -> some View {
+        let visibleThemes = themes
+        return ScrollView {
             VStack(alignment: .leading, spacing: 30) {
                 HStack(alignment: .center) {
                     Text("Gallery").font(GalleryWordmark.font).frame(height: 88, alignment: .leading)
@@ -61,17 +67,27 @@ struct ThemeGallery<Actions: View>: View {
                     Text(L("直接拖动卡片调整顺序，松手后自动保存。"))
                         .font(.callout).foregroundStyle(.secondary).padding(.top, -15)
                 }
-                if themes.isEmpty {
+                if visibleThemes.isEmpty {
                     ContentUnavailableView.search(text: query).frame(maxWidth: .infinity, minHeight: 300)
                 } else {
                     LazyVGrid(columns: columns, alignment: .leading, spacing: 22) {
-                        ForEach(themes) { theme in
+                        ForEach(visibleThemes) { theme in
                             showcase(theme)
                         }
                         if query.isEmpty { importCard }
                     }
                 }
             }.padding(.horizontal, 38).padding(.top, 28).padding(.bottom, 36)
+                .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .topLeading)
+                .background {
+                    Button {
+                        guard selection != nil, draggingID == nil else { return }
+                        selection = nil
+                        store.cancelThemePreparation()
+                    } label: {
+                        Color.clear.contentShape(Rectangle())
+                    }.buttonStyle(.plain).focusable(false).accessibilityHidden(true)
+                }
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .onChange(of: query) { _, _ in reordering = false; clearDrag(); store.cancelThemePreparation() }
@@ -153,53 +169,25 @@ struct ThemeShowcaseCard<Actions: View>: View {
     private var labelFadeOutDuration: Double { reduceMotion ? 0.08 : 0.16 }
     private var elevation: Int { active ? 2 : selected ? 1 : 0 }
     private var visibleElevation: Int { presentedElevation ?? elevation }
-    private var lift: CGSize { CGSize(width: visibleElevation == 2 ? -1 : 0, height: visibleElevation == 2 ? -3 : visibleElevation == 1 ? -2 : 0) }
-    private var depth: CGSize { CGSize(width: visibleElevation == 2 ? 22 : visibleElevation == 1 ? 6 : 0, height: visibleElevation == 2 ? 12 : visibleElevation == 1 ? 6 : 0) }
-    private var backing: Color {
-        visibleElevation == 2 ? Color(white: colorScheme == .dark ? 0.44 : 0.43)
-            : Color(white: colorScheme == .dark ? 0.38 : 0.82)
+    private var lift: CGSize {
+        visibleElevation == 2 ? ShowcaseStyle.activeCard : visibleElevation == 1 ? ShowcaseStyle.selectedCard : .zero
     }
-    private var arrow: Data? {
-        theme.cover ?? theme.roles.first(where: { CursorCatalog.isArrow($0.id) })?.thumbnail
+    private var depth: CGSize {
+        visibleElevation == 2 ? ShowcaseStyle.activeShadow : visibleElevation == 1 ? ShowcaseStyle.selectedShadow : .zero
     }
     var body: some View {
         Button(action: open) {
             ZStack {
-                RoundedRectangle(cornerRadius: 20)
-                    // The opaque face conceals the backing at rest. Reveal it
-                    // through movement, rather than also fading a tiny edge
-                    // from transparent (which only becomes visible at the end).
-                    .fill(backing)
-                    .offset(x: depth.width, y: depth.height)
-                    .shadow(color: .black.opacity(visibleElevation == 2 ? 0.14 : visibleElevation == 1 ? 0.08 : 0),
-                        radius: visibleElevation == 2 ? 8 : 4, x: visibleElevation == 2 ? 3 : 1, y: visibleElevation == 2 ? 5 : 2)
+                ShowcaseBacking(level: visibleElevation, showLabel: active && showActiveLabel,
+                    fade: active ? .easeOut(duration: 0.14) : .easeInOut(duration: labelFadeOutDuration))
+                    .offset(depth)
                 face.offset(lift)
             }
-            .overlay(alignment: .topTrailing) {
-                Group {
-                    if GalleryLocalization.isEnglish {
-                        Text("I\nN\n \nU\nS\nE").font(.system(size: 10, weight: .heavy))
-                            .multilineTextAlignment(.center).lineSpacing(3)
-                    } else {
-                        VStack(spacing: 3) {
-                            ForEach(Array("正在使用"), id: \.self) { character in
-                                Text(String(character))
-                            }
-                        }.font(GalleryStatusTypography.italic)
-                    }
-                }
-                .foregroundStyle(Color(red: 1, green: 0.98, blue: 0.92))
-                .shadow(color: Color.white.opacity(0.72), radius: 1.2)
-                .shadow(color: Color(red: 1, green: 0.97, blue: 0.87).opacity(0.48), radius: 3)
-                .frame(width: 22).padding(.top, 27)
-                .offset(x: 22, y: 12).opacity(active && showActiveLabel ? 1 : 0)
-                .animation(active ? .easeOut(duration: 0.14) : .easeInOut(duration: labelFadeOutDuration), value: active && showActiveLabel)
-                .allowsHitTesting(false).accessibilityHidden(true)
-            }
-            // The face, depth and label all stay inside this fixed grid cell.
-            // Every face keeps the same square size in all three states.
+            // Padding reserves space for elevation. Leave the gaps between
+            // cards available to the gallery's background deselection control.
+            .contentShape(RoundedRectangle(cornerRadius: 20))
             .padding(EdgeInsets(top: 6, leading: 4, bottom: 26, trailing: 28))
-            .aspectRatio(1, contentMode: .fit).contentShape(Rectangle())
+            .aspectRatio(1, contentMode: .fit)
         }
         .buttonStyle(ShowcaseCardButtonStyle())
         .accessibilityLabel("\(reordering ? L("移动主题") : (active || selected ? L("打开主题") : L("选择主题")))：\(theme.localizedName)")
@@ -240,7 +228,7 @@ struct ThemeShowcaseCard<Actions: View>: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 13)
                     .fill(Color.primary.opacity(colorScheme == .dark ? 0.035 : 0.025))
-                if let arrow, let image = EditorImageCache.image(arrow) {
+                if let cover = theme.displayCover, let image = EditorImageCache.image(cover) {
                     Image(nsImage: image).resizable().interpolation(theme.appearance?.effectiveSmoothEdges == false ? .none : .high).scaledToFit()
                         .frame(width: 80, height: 80).shadow(color: .black.opacity(0.09), radius: 4, y: 4)
                 } else {
@@ -283,9 +271,9 @@ struct ThemeRenameSheet: View {
             TextField(L("主题名称"), text: $name).textFieldStyle(.roundedBorder)
             HStack {
                 Spacer()
-                Button(L("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(L("取消")) { dismiss() }.buttonStyle(PromptButtonStyle()).keyboardShortcut(.cancelAction)
                 Button(L("保存名称")) { save(name); dismiss() }.keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent).disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .buttonStyle(PromptButtonStyle(tint: .blue)).disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }.padding(26).frame(width: 380)
     }
@@ -297,22 +285,9 @@ struct ThemeDeleteSheet: View {
     let confirm: () -> Void
     @Environment(\.dismiss) private var dismiss
     var body: some View {
-        VStack(alignment: .leading, spacing: 22) {
-            HStack(spacing: 15) {
-                if let data = theme.cover, let image = EditorImageCache.image(data) {
-                    Image(nsImage: image).resizable().interpolation(.none).scaledToFit().frame(width: 48, height: 48)
-                }
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(L("删除这个主题？")).font(.title2.bold())
-                    Text(theme.localizedName).font(.headline).foregroundStyle(.secondary).lineLimit(2)
-                }
-            }
-            Text(message).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack {
-                Spacer()
-                Button(L("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(L("移入废纸篓"), role: .destructive) { dismiss(); confirm() }.buttonStyle(.borderedProminent).tint(.red)
-            }
-        }.padding(28).frame(width: 420)
+        GalleryPrompt(title: L("删除这个主题？"), message: message, primary: L("移入废纸篓"),
+                      destructive: true, preview: theme.displayCover, smooth: false, detail: theme.localizedName) { choice in
+            if choice == .confirm { confirm() } else { dismiss() }
+        }
     }
 }

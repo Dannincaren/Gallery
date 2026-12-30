@@ -3,6 +3,34 @@ import CoreGraphics
 import GalleryCore
 import GalleryNative
 
+/// One registration can serve multiple cursor IDs. Match the whole resource,
+/// including its logical geometry, before sharing any preparation work.
+struct CursorResourceKey: Hashable {
+    let data: [Data], width: Double, height: Double, hotX: Double, hotY: Double, count: Int, duration: Double
+}
+
+extension CursorResourceKey {
+    init?(_ dictionary: [String: Any]) {
+        guard let data = dictionary["Representations"] as? [Data],
+              let count = dictionary["FrameCount"] as? NSNumber else { return nil }
+        func number(_ key: String) -> Double { (dictionary[key] as? NSNumber)?.doubleValue ?? 0 }
+        self.init(data: data, width: number("PointsWide"), height: number("PointsHigh"),
+                  hotX: number("HotSpotX"), hotY: number("HotSpotY"), count: count.intValue,
+                  duration: number("FrameDuration"))
+    }
+    static func index(_ registered: [String: [String: Any]], in matcher: inout CursorMatcher) {
+        var groups: [Self: [String]] = [:]
+        for (id, resource) in registered {
+            guard let key = Self(resource) else { continue }
+            groups[key, default: []].append(id)
+        }
+        for ids in groups.values {
+            guard let first = ids.first, let resource = registered[first] else { continue }
+            matcher.addRepresentations(resource, roles: ids, applied: true)
+        }
+    }
+}
+
 struct CursorAnimationImages: Sendable {
     struct Sample: Sendable { let index: Int; let images: [CursorFingerprint] }
     let count: Int
@@ -61,8 +89,7 @@ struct CursorRecoveryImages: Sendable {
 /// One worker, one in-flight request. Cached immutable WindowServer seeds
 /// avoid image capture and matching when the cursor resource hasn't changed.
 final class CursorRecognition: @unchecked Sendable {
-    private let sourceMatcher: CursorMatcher
-    private var matcher: CursorMatcher
+    private let matcher: CursorMatcher
     private let queue = DispatchQueue(label: "Gallery.cursor-recognition", qos: .userInitiated)
     private var cache: [Int32: CursorIdentification] = [:]
     private var cachedAt: [Int32: Double] = [:]
@@ -72,22 +99,9 @@ final class CursorRecognition: @unchecked Sendable {
     private var debuggedSeed: Int32 = -1
     #endif
     init(matcher: CursorMatcher, registered: [String: [String: Any]] = [:]) {
-        sourceMatcher = matcher
-        self.matcher = Self.registeredMatcher(matcher, dictionaries: registered)
-    }
-    private static func registeredMatcher(_ source: CursorMatcher, dictionaries: [String: [String: Any]]) -> CursorMatcher {
-        var matcher = source
-        for (id, dictionary) in dictionaries { matcher.addRepresentations(dictionary, role: id, applied: true) }
-        return matcher
-    }
-    func updateRegistered(_ dictionaries: [String: [String: Any]]) {
-        queue.async { [self] in
-            // Rebuild from the source bank instead of accumulating every
-            // historical slider size. Thin text artwork changes substantially
-            // when rasterized down to the actual registered 1x/2x images.
-            matcher = Self.registeredMatcher(sourceMatcher, dictionaries: dictionaries)
-            cache.removeAll(keepingCapacity: true); cachedAt.removeAll(keepingCapacity: true); order.removeAll(keepingCapacity: true)
-        }
+        var combined = matcher
+        CursorResourceKey.index(registered, in: &combined)
+        self.matcher = combined
     }
     func probe(pendingImage: CursorFingerprint? = nil, nativeImages: [CursorFingerprint] = [], nativeAnimation: CursorAnimationImages? = nil,
                nativeRecovery: CursorRecoveryImages? = nil,

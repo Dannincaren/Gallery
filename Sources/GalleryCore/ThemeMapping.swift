@@ -8,8 +8,8 @@ public struct RoleMappingChoice: Codable, Equatable, Hashable, Sendable {
     }
 }
 
-/// Editing metadata only. All runtime settings and clocks belong to the
-/// destination role IDs, even when two destinations use identical artwork.
+/// Each source holds one editable role. Bindings identify native slots, not
+/// separate sets of size, hotspot, version or animation settings.
 public struct ThemeMapping: Codable, Equatable, Sendable {
     public var sources: [CursorRole]
     public var bindings: [String: RoleMappingChoice]
@@ -35,7 +35,7 @@ public struct ThemeMapping: Codable, Equatable, Sendable {
         return CursorCatalog.all.filter { !$0.isAssetOnly && seen.insert(CursorCatalog.family($0.id)).inserted }
     }()
     public static func draft(for theme: GalleryTheme) -> ThemeMapping {
-        if let mapping = theme.mapping, mapping.detailedNativeRoles { return mapping }
+        if let mapping = theme.mapping, mapping.detailedNativeRoles { return mapping.withCurrentSettings(from: theme) }
         if let old = theme.mapping {
             var bindings: [String: RoleMappingChoice] = [:]
             for native in nativeRoles {
@@ -44,7 +44,7 @@ public struct ThemeMapping: Codable, Equatable, Sendable {
                 if let matching { bindings[native.id] = matching }
             }
             return ThemeMapping(sources: old.sources, bindings: bindings,
-                                importBindings: inferredImportBindings(sources: old.sources))
+                                importBindings: inferredImportBindings(sources: old.sources)).withCurrentSettings(from: theme)
         }
         var seen = Set<String>()
         let sources = theme.roles.filter { seen.insert(CursorCatalog.family($0.id)).inserted }
@@ -96,7 +96,7 @@ public struct ThemeMapping: Codable, Equatable, Sendable {
     public func validate() throws {
         let native = Set((detailedNativeRoles ? Self.nativeRoles : Self.legacyRoles).map(\.id))
         let available = Dictionary(sources.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        guard !sources.isEmpty, sources.count <= 80, Set(sources.map(\.id)).count == sources.count,
+        guard sources.count <= 80, Set(sources.map(\.id)).count == sources.count,
               bindings.count <= native.count, bindings.keys.allSatisfy(native.contains),
               bindings.values.allSatisfy({ choice in
                   guard let source = available[choice.sourceID] else { return false }
@@ -110,37 +110,74 @@ public struct ThemeMapping: Codable, Equatable, Sendable {
             try original.validate()
         }
     }
+    /// Earlier archives stored a separate copy per destination. Use the same
+    /// first destination as the sidebar. Retained, unassigned sources keep their
+    /// last settings. Opening a draft never rewrites the original archive.
+    private func withCurrentSettings(from theme: GalleryTheme) -> ThemeMapping {
+        var result = self
+        var first: [String: CursorRole] = [:]
+        var nativeOnly = Set<String>()
+        for role in theme.roles {
+            let slot = NativeCursorCatalog.identity(role.id)
+            guard let id = bindings[slot]?.sourceID else { continue }
+            // A legacy "use native" switch is an unpaired slot in the editor.
+            // Keep its material available and never silently activate it on load.
+            if role.usesNative { nativeOnly.insert(slot) }
+            if first[id] == nil || (first[id]?.usesNative == true && !role.usesNative) {
+                first[id] = role
+            }
+        }
+        result.sources = sources.map { source in
+            guard let role = first[source.id] else { return source }
+            return role.identified(as: source)
+        }
+        result.bindings = bindings.filter { !nativeOnly.contains($0.key) }
+            .mapValues { RoleMappingChoice(sourceID: $0.sourceID) }
+        result.importBindings = importBindings?.mapValues { RoleMappingChoice(sourceID: $0.sourceID) }
+        return result
+    }
+
     public func applying(to input: GalleryTheme, deleteUnused: Bool) throws -> GalleryTheme {
         try validate()
         guard !bindings.isEmpty else { throw ThemeError.invalid(L("请至少绑定一个系统角色。")) }
         var result = input
+        var saved = self
         let previous = Self.draft(for: input)
+        let priorSources = Dictionary(uniqueKeysWithValues: previous.sources.map { ($0.id, $0) })
+        let natives = detailedNativeRoles ? Self.nativeRoles : Self.legacyRoles
+        let used = Set(bindings.values.map(\.sourceID))
+        // Resolve against the original assignments before moving any slots. In
+        // particular, unbinding the last slot must leave its edited role intact.
+        if deleteUnused { saved.sources.removeAll { !used.contains($0.id) } }
+        for index in saved.sources.indices {
+            let id = saved.sources[index].id
+            if let current = priorSources[id] { saved.sources[index] = current }
+            if used.contains(id) { saved.sources[index].usesNative = false }
+            // Accept explicit choices from older callers once per material.
+            if let choice = natives.lazy.compactMap({ bindings[$0.id] }).first(where: {
+                $0.sourceID == id && $0.normalVariantID != nil
+            }), let role = saved.role(for: choice) {
+                saved.sources[index] = role
+            }
+        }
+        saved.bindings = bindings.mapValues { RoleMappingChoice(sourceID: $0.sourceID) }
+        let retained = Set(saved.sources.map(\.id))
+        saved.importBindings = (importBindings ?? restoringImportBindings.bindings)
+            .filter { retained.contains($0.value.sourceID) }
+            .mapValues { RoleMappingChoice(sourceID: $0.sourceID) }
         var copies: [CursorRole] = []
-        for native in detailedNativeRoles ? Self.nativeRoles : Self.legacyRoles {
-            guard let choice = bindings[native.id], let source = role(for: choice) else { continue }
-            let unchanged = previous.bindings[native.id] == choice
-            // Preserve edits to each destination when revisiting the mapping
-            // window. Rebinding explicitly creates a fresh value copy.
+        for native in natives {
+            guard let choice = saved.bindings[native.id], let source = saved.role(for: choice) else { continue }
             let ids = detailedNativeRoles ? NativeCursorCatalog.identifiers(for: native.id)
                 : CursorCatalog.all.filter { CursorCatalog.family($0.id) == native.id }.map(\.id)
-            let existing = input.roles.filter { ids.contains($0.id) }
-            let canonical = existing.first { $0.id == native.id } ?? existing.first ?? source
             for id in ids {
-                var copy = unchanged ? (input.mapping?.detailedNativeRoles == true
-                    ? (existing.first { $0.id == id } ?? canonical) : canonical) : source
-                copy.id = id; copy.name = native.title
-                if !unchanged || existing.isEmpty { copy.usesNative = false }
+                var copy = source
+                copy.id = id
+                copy.name = native.title
                 copies.append(copy)
             }
         }
         result.roles = copies
-        var saved = self
-        if saved.importBindings == nil { saved.importBindings = restoringImportBindings.bindings }
-        if deleteUnused {
-            let used = Set(bindings.values.map(\.sourceID))
-            saved.sources.removeAll { !used.contains($0.id) }
-            saved.importBindings = saved.importBindings?.filter { used.contains($0.value.sourceID) }
-        }
         result.mapping = saved
         try result.validate()
         return result
@@ -232,8 +269,125 @@ public enum MappingLayout {
     }
 }
 
-/// Sidebar grouping is presentation only. Each destination still edits its own
-/// independent CursorRole, and unassigned imported sources remain discoverable.
+private extension CursorRole {
+    func identified(as reference: CursorRole) -> CursorRole {
+        var result = self
+        result.id = reference.id
+        result.name = reference.name
+        return result
+    }
+}
+
+extension GalleryTheme {
+    /// Keep imported material unassigned until the user chooses a native
+    /// cursor. Existing slots, settings and import defaults are unchanged.
+    public mutating func addUnassignedRole(name: String, clips: [Motion: CursorClip]) throws -> String {
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { throw ThemeError.invalid(L("请输入角色名称。")) }
+        guard !clips.isEmpty else { throw ThemeError.invalid(L("请至少导入一个状态。")) }
+        var draft = ThemeMapping.draft(for: self)
+        guard draft.sources.count < 80 else { throw ThemeError.invalid(L("每个主题最多可保留 80 个角色。")) }
+        let id = "com.apple.gallery.Imported." + UUID().uuidString
+        let role = CursorRole(id: id, name: title,
+                              clips: Dictionary(uniqueKeysWithValues: clips.map { ($0.key.rawValue, $0.value) }))
+        draft.sources.append(role)
+        var candidate = self
+        candidate.mapping = draft
+        try candidate.validate()
+        try CursorImages.validateResources(candidate)
+        self = candidate
+        return id
+    }
+
+    /// Settings follow the imported material. OS identity remains separate so
+    /// recognition never conflates, for example, a resize cursor and an arrow.
+    public func settingsFamily(_ id: String) -> String {
+        let identity = roleFamily(id)
+        guard let mapping, mapping.detailedNativeRoles else { return identity }
+        return mapping.bindings[identity]?.sourceID ?? identity
+    }
+
+    /// Update the material once, then expand it into compatible native slots.
+    /// Unmapped themes keep their usual field-by-field alias editing behavior.
+    public mutating func updateRoleSettings(for id: String, _ edit: (inout CursorRole) -> Void) {
+        let family = settingsFamily(id)
+        let indices = roles.indices.filter { settingsFamily(roles[$0].id) == family }
+        guard let first = indices.first else { return }
+        guard var saved = mapping, saved.detailedNativeRoles,
+              let index = saved.sources.firstIndex(where: { $0.id == family }) else {
+            for i in indices { edit(&roles[i]) }
+            return
+        }
+        var value = roles[first]
+        edit(&value)
+        for i in indices { roles[i] = value.identified(as: roles[i]) }
+        saved.sources[index] = value.identified(as: saved.sources[index])
+        // An older binding may point at a version that a template just replaced.
+        func updatedChoice(_ choice: RoleMappingChoice) -> RoleMappingChoice {
+            choice.sourceID == family ? RoleMappingChoice(sourceID: family) : choice
+        }
+        if saved.bindings.values.contains(where: { $0.normalVariantID != nil }) {
+            saved.bindings = saved.bindings.mapValues(updatedChoice)
+        }
+        if saved.importBindings?.values.contains(where: { $0.normalVariantID != nil }) == true {
+            saved.importBindings = saved.importBindings?.mapValues(updatedChoice)
+        }
+        mapping = saved
+    }
+
+    /// Remove a single state from the material, including its variants. If
+    /// no state survives, retire every slot and import binding for that source.
+    @discardableResult
+    public mutating func removeState(_ motion: Motion, from id: String) throws -> Bool {
+        guard let role = roles.first(where: { $0.id == id }), role.clip(motion) != nil else { return false }
+        var result = self
+        let removeRole = role.clips.count == 1
+        let key = motion.rawValue
+        if let old = result.mapping, !old.detailedNativeRoles {
+            result.mapping = ThemeMapping.draft(for: self)
+        }
+        if removeRole {
+            let family = result.settingsFamily(id)
+            let removed = Set(result.roles.filter { result.settingsFamily($0.id) == family }.map(\.id))
+            result.roles.removeAll { removed.contains($0.id) }
+            if var map = result.mapping {
+                map.sources.removeAll { $0.id == family }
+                map.bindings = map.bindings.filter { $0.value.sourceID != family }
+                map.importBindings = map.importBindings?.filter { $0.value.sourceID != family }
+                result.mapping = map
+            } else if result.roles.isEmpty {
+                // Keep an editable empty theme. Adding a source and assigning
+                // it later must work even after the final role was removed.
+                result.mapping = ThemeMapping(sources: [], bindings: [:], importBindings: [:])
+            }
+        } else {
+            result.updateRoleSettings(for: id) { source in
+                source.clips[key] = nil
+                source.variants[key] = nil
+                source.selectedVariants[key] = nil
+            }
+        }
+        try result.validate()
+        self = result
+        return removeRole
+    }
+
+    /// Project older archives for playback without migrating them on launch.
+    public func sharingRoleSettings() -> GalleryTheme {
+        guard mapping?.detailedNativeRoles == true else { return self }
+        var result = self
+        let current = ThemeMapping.draft(for: self)
+        result.mapping = current
+        result.roles = roles.map { role in
+            guard let choice = current.bindings[NativeCursorCatalog.identity(role.id)],
+                  let source = current.role(for: choice) else { return role }
+            return source.identified(as: role)
+        }
+        return result
+    }
+}
+
+/// Unassigned imported materials remain available in the sidebar.
 public struct ThemeRoleGroup: Identifiable, Sendable {
     public let source: CursorRole
     public let destinations: [CursorRole]
@@ -243,16 +397,19 @@ extension GalleryTheme {
     public var editorRoleGroups: [ThemeRoleGroup] {
         guard let mapping, mapping.detailedNativeRoles else {
             var seen = Set<String>()
-            return roles.filter { seen.insert(roleFamily($0.id)).inserted }.map { ThemeRoleGroup(source: $0, destinations: [$0]) }
-        }
-        return mapping.sources.map { source in
-            let ids = Set(mapping.bindings.filter { $0.value.sourceID == source.id }.map(\.key))
-            var seen = Set<String>()
-            let destinations = roles.filter {
-                let id = NativeCursorCatalog.identity($0.id)
-                return ids.contains(id) && seen.insert(id).inserted
+            return roles.filter { seen.insert(roleFamily($0.id)).inserted }.map {
+                ThemeRoleGroup(source: $0, destinations: $0.usesNative ? [] : [$0])
             }
-            return ThemeRoleGroup(source: source, destinations: destinations)
         }
+        // Each native slot has at most one source. Collect its first
+        // non-native alias in role order, then emit groups in source order.
+        var bySource = [String: [CursorRole]]()
+        var seen = Set<String>()
+        for role in roles where !role.usesNative {
+            let slot = NativeCursorCatalog.identity(role.id)
+            guard let source = mapping.bindings[slot]?.sourceID, seen.insert(slot).inserted else { continue }
+            bySource[source, default: []].append(role)
+        }
+        return mapping.sources.map { ThemeRoleGroup(source: $0, destinations: bySource[$0.id] ?? []) }
     }
 }

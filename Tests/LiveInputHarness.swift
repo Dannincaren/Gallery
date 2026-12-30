@@ -169,7 +169,7 @@ struct LiveInputHarness {
             runtime = CursorRuntime(recoveryURL: root.appendingPathComponent("recovery.plist"))
             delegate.runtime = runtime
             if runtime!.hasRecovery { runtime!.recover() }
-            if let scale = config["scale"].flatMap(Double.init) { runtime!.setScale(scale) }
+            if let scale = config["scale"].flatMap(Double.init), scale.isFinite { theme.pointerScale = min(3, max(0.25, scale)) }
             runtime!.start(theme)
             print("START", runtime!.enabled, runtime!.error ?? runtime!.status)
             guard runtime!.enabled else { throw ThemeError.invalid(runtime!.error ?? "启用失败") }

@@ -65,6 +65,8 @@ bash Scripts/import-preview-check.sh
 
 The update harness uses local URLProtocol fixtures by default: no automatic requests, single-flight checks, local/stable numeric version comparison, offline/HTTP failures and cancellation. An explicit `bash Scripts/update-check.sh --live` performs an anonymous read of the official repository's latest stable release. Repository identity uses the permanent numeric ID, so account or repository renames do not break the request.
 
+Check both architectures with reversed asset order and a shared checksum file.
+Missing, duplicate or unsupported packages must leave the release page available.
 In-app download checks additionally cover official asset URLs and digests,
 checksum-file fallback, streamed 2 MiB metadata limits, streamed download integrity, atomic destination
 replacement, invalid content/size/status, cancellation without partial files,
@@ -150,23 +152,25 @@ To run just those synthetic click-isolation checks, append `--role-clicks-only` 
 
 Review arrows, text and links while stationary and moving in native and third-party apps. Test rapid clicks, held drags and release, idle, resize dividers, Dock, Mission Control, Spaces/full screen, custom application cursors, shake-to-enlarge, changing size, import previews, stop/quit and recovery. The application supplies the native role; Gallery does not inspect page contents to infer links. Some applications intentionally choose an arrow in editable text.
 
+Check all four window corners and move along each adjoining edge before returning to the content. Compare the editor and another resizable window with a static theme, an animated theme above 64 pt on a 2× display, a theme retaining system resize cursors, and after stopping Gallery. Record the displayed direction and whether dragging actually resizes the window separately. A restored image alone cannot verify the window's hit testing.
+
 Performance measurements must preserve theme, scale, frame rate and observation mode. Report CPU separately from WindowServer and from energy use. A callback or resource-preparation timing is not physical input-to-display latency. See [1.0 measurements](PERFORMANCE-1.0.0.md).
 
 ## Release package
 
 ```sh
-GALLERY_UNIVERSAL=1 bash Scripts/build.sh
+bash Scripts/build-release.sh
 ```
 
 Local four-part previews can be packaged separately without changing the formal
 source version or overwriting `dist`:
 
 ```sh
-GALLERY_UNIVERSAL=1 GALLERY_LOCAL_VERSION=1.0.3.7 GALLERY_LOCAL_BUILD=35 \
+GALLERY_ARCH=arm64 GALLERY_LOCAL_VERSION=1.2.0.1 GALLERY_LOCAL_BUILD=74 \
   GALLERY_OUTPUT_DIR=/tmp/gallery-local-package bash Scripts/build.sh
 ```
 
-Verify both Mach-O architectures, signatures after unzip, embedded helper launch, version, dependency paths, required fonts/licenses and archive integrity. Search the final shipped binaries and documentation for local user paths and private fixture names. Keep debug symbols, credentials, recovery journals and third-party artwork outside the published archive.
+Run `shasum -a 256 -c SHA256SUMS.txt` inside the output directory. Unzip each package separately and verify that both the main executable and import helper contain only the named architecture. Check signatures after unzip, embedded helper launch, version, dependency paths, required fonts/licenses and archive integrity. Search the final shipped binaries and documentation for local user paths and private fixture names. Keep debug symbols, credentials, recovery journals and third-party artwork outside the published archive.
 
 Releases are ad-hoc signed unless a Developer ID identity is supplied. This does not imply notarization. A push to `main` builds and checks an artifact; it does not automatically publish a release.
 
@@ -177,21 +181,26 @@ bash Scripts/mapping-check.sh
 ```
 
 Uses a temporary theme library and runtime spy, without replacing system
-cursors. Checks cover mapped text/vertical-text independence through real editor
-operations, directional resize/hand/drag independence, true alias synchronization,
-selection toggling and save-prompt order, persistence, stale-window
+cursors. Checks cover shared size, hotspot, idle and animation settings across
+mapped slots while preserving native resize, hand, drag and text identities.
+They also exercise grouping, search, undo, redo, save-prompt order, persistence, stale-window
 and active-theme guards, bounded preview caches, pixel/shadow behavior, and
 original artwork isolation from live cursors/theme recovery files, local OS PDF
 cache construction, reuse, OS invalidation, corrupt header/image rebuilding,
 complete compatibility fallback and 46-role coverage,
 Retina resolution, correct horizontal/vertical text artwork, stable native
 animation canvases and adaptive theme cropping, and a hidden native
-viewport moving from the top to a deep scroll position and back. Core checks cover
+viewport moving from the top to a deep scroll position and back. The viewport
+checks include intermediate positions in both directions, manual interruption,
+reduced motion and document edges. With one theme running, the settings sheet's
+appearance, animation defaults and app exclusions stay locked while browsing
+another theme. Its own mapping and pixel-art controls remain editable. Stopping
+unlocks the defaults without reselecting the running theme. Core checks cover
 legacy-to-detailed mapping archives, real local-archive compaction without changing
-imported files, all 32 alternatives, reference validation, and two-way stable
-card placement, source-first native grouping and crossing removal over repeated
-binding changes. Verify first-use guidance, live variant popovers, hollow ports,
-light/dark connections and the two separate save sheets in the native UI.
+imported files, all 32 alternatives, reference validation, unassigned materials
+and reassigning after an archive round trip. Verify first-use guidance, card
+and icon clicks, scrolling selected rows, search focus, blue pairing labels,
+light and dark previews and both save sheets in the native UI.
 These checks do not validate global playback for the expanded catalog or native
 Wait restoration. See [cursor mapping](CURSOR-MAPPING.md).
 
@@ -206,12 +215,23 @@ matches that exact result. This does not establish reliable crash or desktop
 restoration. The preview must still be tested through Apply, Stop and normal Quit.
 
 
-The mapping checks also cover consumed endpoint selection, Undo and undoable
-import reset, source-name sidebar grouping with independent destination edits,
-retained unassigned sources, eased scrolling without overshoot, manual-scroll
-cancellation and reduced-motion positioning. Before packaging, review connection
-highlight/double-click behavior, pressed ports, resized cards and both fixed-size
-thumbnail confirmation sheets in the native preview.
+Check that Save is disabled initially and after undoing all changes.
+With a changed pairing, click Done and check that Save stays blue throughout
+the transition. For unused materials, choose Delete and Save, then cancel
+the warning and verify that the list is unchanged. On separate test copies,
+verify Keep and Save retains the unused materials and confirming deletion
+removes only those materials.
+
+Delete the unassigned Arrow material from an isolated theme. Verify that the
+gallery, sidebar and theme overview show another role and that a user-selected
+cover still takes priority. Add a variant from another theme, then switch back
+and verify the original clip, size, other states and pairings.
+
+Check that clicking a small icon opens its material without disconnecting it.
+Change a version in the sidebar with the mapping window open. Pair another
+cursor with that source and verify the preview and saved settings agree.
+Save, return to the sidebar, change a role and confirm its siblings follow.
+Moving a cursor to a different material must give it that material's settings.
 
 Adaptive material checks scan the visible union of all frames without changing
 source bytes or timing. They verify per-material fit, logical-point scale
@@ -231,7 +251,7 @@ owners, failed hide calls, duplicate presentation and queued-movement cleanup.
 It does not rewrite or hide the user's system cursor.
 
 The energy harness additionally checks the real CursorRuntime handover to and
-from this overlay, independent click phases, live scale and status publisher
+from this overlay, independent click phases, scale at activation and status publisher
 isolation. Manual bounded eight-second target tests verified automatic PRTS
 playback, repeated handover after rearming the one-shot observer, and native
 cursor restoration when leaving the hung window. Original Wait resources

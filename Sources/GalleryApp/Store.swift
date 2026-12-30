@@ -13,6 +13,10 @@ final class GalleryStore: ObservableObject {
     @Published var theme: GalleryTheme
     @Published var selectedRole = ""
     @Published var selectedMotion: Motion = .normal
+    @Published var frameDraft: FrameSequenceDraft?
+    @Published var showingFrameDecision = false
+    var frameDecision: FrameDecision?
+    weak var editorWindow: NSWindow?
     @Published var message: String?
     @Published var importReview: ThemeImportReview?
     @Published private(set) var importing = false
@@ -20,6 +24,7 @@ final class GalleryStore: ObservableObject {
     @Published private(set) var library: [LibraryTheme] = []
     @Published private(set) var selectedThemeID: String
     @Published private(set) var activeThemeID: String?
+    @Published private(set) var lastAppliedThemeID: String?
     @Published private(set) var switchingTheme = false
     @Published private(set) var mappingEditorOpen = false
     private var mappingEditors = Set<UUID>()
@@ -76,18 +81,23 @@ final class GalleryStore: ObservableObject {
                 }
             } else if let saved = try? read(root.appendingPathComponent("current.gallery")) { loaded = saved }
         }
-        theme = loaded; selectedThemeID = selected; selectedRole = loaded.roles[0].id
+        theme = loaded; selectedThemeID = selected; selectedRole = loaded.roles.first?.id ?? ""
         if rows.isEmpty { rows = [LibraryTheme(id: selected, theme: loaded)] }
         library = rows
+        if selectionDefaults, let saved = UserDefaults.standard.string(forKey: "lastAppliedThemeID"),
+           rows.contains(where: { $0.id == saved }) { lastAppliedThemeID = saved }
         if !preview { saveNow() }
     }
     func setPreviewTheme(_ theme: GalleryTheme) {
-        self.theme = theme; selectedRole = theme.roles[0].id
+        self.theme = theme; selectedRole = theme.roles.first?.id ?? ""
         library = [ThemeLibrary.thumbnails(id: selectedThemeID, theme: theme, previous: nil)]
     }
     func handleLaunch() {
         guard !handledLaunch else { return }; handledLaunch = true
         runtime.setShakeEnabled(preferences.shakeToLocate)
+        preferences.$fastClickFeedback.removeDuplicates().sink { [weak self] value in
+            self?.runtime.setFastClickFeedback(value)
+        }.store(in: &subscriptions)
         if selectionDefaults {
             runtime.$enabled.combineLatest(preferences.$hideDockIconWhileRunning)
                 .map { $0 && $1 }.removeDuplicates().sink { [weak self] _ in
@@ -102,17 +112,13 @@ final class GalleryStore: ObservableObject {
                 }.store(in: &subscriptions)
             }
         }
-        if preferences.applyAtLaunch && !runtime.hasRecovery {
-            let saved = selectionDefaults ? UserDefaults.standard.string(forKey: "lastAppliedThemeID") : nil
-            let target = saved.flatMap { id in library.contains(where: { $0.id == id }) ? id : nil } ?? selectedThemeID
-            selectTheme(target, activate: true)
-        }
+        if preferences.applyAtLaunch { applyLastUsedTheme() }
     }
     func refreshDockVisibility() {
         guard selectionDefaults else { return }
         // SwiftUI can restore the regular activation policy when reopening a
         // window. Reapply after that transaction, without a polling timer.
-        let apply = { [weak self] in
+        let apply: @MainActor @Sendable () -> Void = { [weak self] in
             guard let self else { return }
             let policy: NSApplication.ActivationPolicy = self.runtime.enabled && self.preferences.hideDockIconWhileRunning ? .accessory : .regular
             if NSApp.activationPolicy() != policy { NSApp.setActivationPolicy(policy) }
@@ -129,10 +135,14 @@ final class GalleryStore: ObservableObject {
     }
     func isActiveTheme(_ id: String) -> Bool { runtime.enabled && activeThemeID == id }
     var editingActiveTheme: Bool { isActiveTheme(selectedThemeID) }
+    // The settings sheet is shared by the gallery and every theme editor.
+    // Browsing another theme must not lift its running-session lock.
+    var canEditThemeDefaults: Bool { !runtime.enabled && !importing }
+    var canEditSize: Bool { !editingActiveTheme && !importing }
     var canEditMapping: Bool { !editingActiveTheme && !importing }
     var canSwitchTheme: Bool { !switchingTheme && !mappingEditorOpen && !importing }
     func beginMappingEditor(_ id: UUID) -> Bool {
-        guard canEditMapping else { return false }
+        guard canEditMapping, !hasFrameChanges else { return false }
         mappingEditors.insert(id); mappingEditorOpen = true; return true
     }
     func endMappingEditor(_ id: UUID) { mappingEditors.remove(id); mappingEditorOpen = !mappingEditors.isEmpty }
@@ -151,84 +161,209 @@ final class GalleryStore: ObservableObject {
     }
     func applyCurrentTheme() {
         guard canSwitchTheme else { return }
+        if hasFrameChanges {
+            confirmFrameChanges { [weak self] in self?.applyCurrentTheme() }
+            return
+        }
+        if frameDraft != nil { discardFrameChanges() }
         saveNow(wait: true)
-        guard saveStatus == L("已保存在本机"), beginThemeSwitch(.activate), runtime.stop() else { return }
-        runtime.start(theme)
-        activeThemeID = runtime.enabled ? selectedThemeID : nil
-        if runtime.enabled && selectionDefaults { UserDefaults.standard.set(selectedThemeID, forKey: "lastAppliedThemeID") }
+        guard saveStatus == L("已保存在本机") else { return }
+        activate(theme, id: selectedThemeID)
+    }
+    func applyLastUsedTheme() {
+        guard !runtime.enabled, canSwitchTheme, !runtime.hasRecovery,
+              let id = lastAppliedThemeID, library.contains(where: { $0.id == id }) else { return }
+        if id == selectedThemeID { applyCurrentTheme(); return }
+        // The menu can resume A while the user is editing B. Do not navigate
+        // the editor, change the current archive, or discard the current edit.
+        importing = true
+        loadLibraryTheme(id) { [weak self] result in
+            guard let self else { return }
+            self.importing = false
+            guard !self.runtime.enabled, id == self.lastAppliedThemeID else { return }
+            switch result {
+            case .success(let saved): self.activate(saved, id: id)
+            case .failure(let error): self.message = error.localizedDescription
+            }
+        }
+    }
+    private func activate(_ value: GalleryTheme, id: String) {
+        guard !value.roles.isEmpty else { message = L("请先添加角色并完成配对。"); return }
+        guard beginThemeSwitch(.activate), runtime.stop() else { return }
+        runtime.start(value)
+        activeThemeID = runtime.enabled ? id : nil
+        guard runtime.enabled else { return }
+        lastAppliedThemeID = id
+        if selectionDefaults { UserDefaults.standard.set(id, forKey: "lastAppliedThemeID") }
     }
     var visibleRoles: [CursorRole] {
         var seen = Set<String>()
-        return theme.roles.filter { seen.insert(theme.roleFamily($0.id)).inserted }
+        return theme.roles.filter { seen.insert(theme.settingsFamily($0.id)).inserted }
     }
     var roleIndex: Int? { theme.roles.firstIndex { $0.id == selectedRole } }
     var clip: CursorClip? { roleIndex.flatMap { theme.roles[$0].clip(selectedMotion) } }
-    func edit(_ action: (inout CursorClip) -> Void) {
+    private struct Geometry: Equatable {
+        let hotX, hotY, width, height: Double
+        init(_ clip: CursorClip) {
+            hotX = clip.hotX; hotY = clip.hotY
+            width = clip.width; height = clip.height
+        }
+        func restore(_ clip: inout CursorClip) {
+            clip.hotX = hotX; clip.hotY = hotY
+            clip.width = width; clip.height = height
+        }
+    }
+    private struct GeometryTarget: Equatable {
+        let theme, source: String
+        let motion: Motion
+        let variant: String?
+    }
+    private var geometryTarget: GeometryTarget? {
+        guard let index = roleIndex else { return nil }
+        return GeometryTarget(theme: selectedThemeID, source: theme.settingsFamily(selectedRole), motion: selectedMotion,
+                              variant: theme.roles[index].selectedVariants[selectedMotion.rawValue])
+    }
+    private var geometryHistory: [(target: GeometryTarget, before: Geometry, after: Geometry)] = []
+    var canUndoGeometry: Bool {
+        guard !editingActiveTheme, let last = geometryHistory.last, let clip else { return false }
+        return last.target == geometryTarget && last.after == Geometry(clip)
+    }
+    func undoGeometry() {
+        guard canUndoGeometry, let last = geometryHistory.popLast() else { return }
+        edit(recordGeometry: false) { last.before.restore(&$0) }
+    }
+    func edit(recordGeometry: Bool = true, _ action: (inout CursorClip) -> Void) {
         guard !editingActiveTheme, let index = roleIndex, var clip else { return }
+        let before = Geometry(clip)
         action(&clip)
-        let family = theme.roleFamily(theme.roles[index].id)
-        for i in theme.roles.indices where theme.roleFamily(theme.roles[i].id) == family { theme.roles[i].clips[selectedMotion.rawValue] = clip }
+        if recordGeometry, before != Geometry(clip), let target = geometryTarget {
+            if !canUndoGeometry { geometryHistory.removeAll() }
+            geometryHistory.append((target, before, Geometry(clip)))
+            if geometryHistory.count > 32 { geometryHistory.removeFirst() }
+        }
+        let key = selectedMotion.rawValue
+        let role = theme.roles[index]
+        let implicit = role.selectedVariants[key] == nil ? role.currentVariantID(for: selectedMotion) : nil
+        theme.updateRoleSettings(for: role.id) { item in
+            item.clips[key] = clip
+            // Keep old imports without explicit IDs on the same version when
+            // adjusting geometry while a frame draft is open.
+            if let implicit, let index = item.variants[key]?.firstIndex(where: { $0.id == implicit }) {
+                item.variants[key]?[index].clip = clip
+            }
+        }
         changed()
     }
-    func duplicateFrame(at index: Int) -> Int? {
-        guard !editingActiveTheme, var clip else { return nil }
-        do {
-            let inserted = try clip.duplicateFrame(at: index)
-            edit { $0 = clip }; return inserted
-        } catch { message = error.localizedDescription; return nil }
-    }
     func setThemeCover(at index: Int) {
-        guard !preview, !importing, let clip, clip.frames.indices.contains(index), theme.coverFrame != clip.frames[index] else { return }
+        guard !preview, !importing, let clip = framePreviewClip, clip.frames.indices.contains(index), theme.coverFrame != clip.frames[index] else { return }
         theme.coverFrame = clip.frames[index]; changed(); saveNow()
     }
     func resetThemeCover() {
         guard !preview, !importing, theme.coverFrame != nil else { return }
         theme.coverFrame = nil; changed(); saveNow()
     }
-    func selectVariant(_ id: String, for motion: Motion) {
-        guard !editingActiveTheme, let index = roleIndex else { return }
+    @discardableResult func selectVariant(_ id: String, for motion: Motion) -> Bool {
+        guard !editingActiveTheme, !hasFrameChanges, let index = roleIndex else { return false }
+        discardFrameChanges()
         var role = theme.roles[index]; role.selectVariant(id, for: motion)
         copyVariants(role, motion: motion)
         changed()
+        return true
     }
-    private func copyVariants(_ role: CursorRole, motion: Motion) {
-        let family = theme.roleFamily(role.id), key = motion.rawValue
-        for i in theme.roles.indices where theme.roleFamily(theme.roles[i].id) == family {
-            theme.roles[i].clips[key] = role.clips[key]
-            theme.roles[i].variants[key] = role.variants[key]
-            theme.roles[i].selectedVariants[key] = role.selectedVariants[key]
+    struct AnimationDeletion: Identifiable {
+        let id = UUID()
+        let themeID: String
+        let role: CursorRole
+        let motion: Motion
+        let preview: Data
+        let wholeState: Bool
+        var removesRole: Bool { wholeState && role.clips.count == 1 }
+        var name: String {
+            let selected = role.currentVariantID(for: motion)
+            return role.variants[motion.rawValue]?.first { $0.id == selected }?.localizedName ?? L("当前素材")
         }
     }
-    func addVariant(_ clip: CursorClip, name: String, for motion: Motion) throws {
-        guard !editingActiveTheme, let index = roleIndex else { return }
-        try clip.validate()
-        let key = motion.rawValue
-        guard (theme.roles[index].variants[key]?.count ?? 0) < 31 else { throw ThemeError.invalid(L("每个状态最多保留 32 套素材。")) }
-        let id = UUID().uuidString
-        var role = theme.roles[index]
-        role.variants[key, default: []].append(CursorVariant(id: id, name: name, clip: clip))
-        role.selectVariant(id, for: motion); copyVariants(role, motion: motion)
-        changed()
+    func requestVariantDeletion(frame: Int = 0) -> AnimationDeletion? {
+        guard canEditFrames, !hasFrameChanges, let index = roleIndex, let clip,
+              clip.frames.indices.contains(frame), theme.roles[index].hasMultipleVariants(for: selectedMotion) else { return nil }
+        return AnimationDeletion(themeID: selectedThemeID, role: theme.roles[index], motion: selectedMotion,
+                                 preview: clip.frames[frame], wholeState: false)
     }
-    func importVariant() {
-        guard !editingActiveTheme else { return }
+    func requestStateRemoval(frame: Int) -> AnimationDeletion? {
+        guard canEditFrames, let index = roleIndex, let clip = framePreviewClip,
+              clip.frames.indices.contains(frame) else { return nil }
+        return AnimationDeletion(themeID: selectedThemeID, role: theme.roles[index], motion: selectedMotion,
+                                 preview: clip.frames[frame], wholeState: true)
+    }
+    @discardableResult func confirmDeletion(_ target: AnimationDeletion) -> Bool {
+        if !target.wholeState { return deleteVariant(target) }
+        guard let current = requestStateRemoval(frame: 0), current.themeID == target.themeID,
+              current.motion == target.motion, current.role == target.role else { return false }
+        return removeClip()
+    }
+    @discardableResult func deleteVariant(_ target: AnimationDeletion) -> Bool {
+        guard !target.wholeState, let current = requestVariantDeletion(), current.themeID == target.themeID,
+              current.motion == target.motion, current.role == target.role else { return false }
+        var role = current.role
+        guard role.removeCurrentVariant(for: current.motion) else { return false }
+        copyVariants(role, motion: current.motion)
+        discardFrameChanges()
+        geometryHistory.removeAll()
+        changed()
+        return true
+    }
+    private func copyVariants(_ role: CursorRole, motion: Motion) {
+        let key = motion.rawValue
+        theme.updateRoleSettings(for: role.id) {
+            $0.clips[key] = role.clips[key]
+            $0.variants[key] = role.variants[key]
+            $0.selectedVariants[key] = role.selectedVariants[key]
+        }
+    }
+    @discardableResult
+    func addVariant(_ clip: CursorClip, name: String, for motion: Motion) throws -> Bool {
+        guard !editingActiveTheme, !importing, !hasFrameChanges else { return false }
+        try ThemeLibrary.addVariant(clip, name: name, for: motion, to: selectedRole, in: &theme)
+        changed()
+        return true
+    }
+    func importVariant() -> Bool {
+        guard !editingActiveTheme else { return false }
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.image, .data]; panel.allowsMultipleSelection = false
         panel.message = L("为「\(selectedMotion.title)」添加另一套素材，保留已有版本。支持 PNG、GIF、CUR、ANI。")
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do { try addVariant(AnimationImport.read(url), name: url.lastPathComponent, for: selectedMotion) }
-        catch { message = error.localizedDescription }
+        guard panel.runModal() == .OK, let url = panel.url else { return false }
+        do {
+            return try addVariant(AnimationImport.read(url), name: url.lastPathComponent, for: selectedMotion)
+        } catch {
+            message = error.localizedDescription
+            return false
+        }
     }
     func createClip() {
-        guard !editingActiveTheme, let index = roleIndex else { return }
-        let family = theme.roleFamily(theme.roles[index].id), clip = theme.roles[index].clip(.normal)
-        for i in theme.roles.indices where theme.roleFamily(theme.roles[i].id) == family { theme.roles[i].clips[selectedMotion.rawValue] = clip }
+        guard !editingActiveTheme, selectedMotion != .normal, let index = roleIndex,
+              var normal = theme.roles[index].clip(.normal) else { return }
+        // A newly created animation owns its own baseline.
+        normal.originalFrames = nil
+        normal.frameNumbers = nil
+        normal.lastAssignedFrameNumber = nil
+        let key = selectedMotion.rawValue
+        theme.updateRoleSettings(for: theme.roles[index].id) { $0.clips[key] = normal }
         changed()
     }
-    func removeClip() {
-        guard !editingActiveTheme, selectedMotion != .normal, let index = roleIndex else { return }
-        let family = theme.roleFamily(theme.roles[index].id)
-        for i in theme.roles.indices where theme.roleFamily(theme.roles[i].id) == family { theme.roles[i].clips.removeValue(forKey: selectedMotion.rawValue) }
-        changed()
+    @discardableResult func removeClip() -> Bool {
+        guard canEditFrames, clip != nil else { return false }
+        var candidate = theme
+        do {
+            let removed = try candidate.removeState(selectedMotion, from: selectedRole)
+            guard commitFrameTheme(candidate) else { return false }
+            discardFrameChanges()
+            geometryHistory.removeAll()
+            if removed {
+                selectedRole = theme.roles.first?.id ?? ""
+                selectedMotion = .normal
+            }
+            return true
+        } catch { message = error.localizedDescription; return false }
     }
     private func refreshEntry() {
         if let index = library.firstIndex(where: { $0.id == selectedThemeID }) {
@@ -264,26 +399,55 @@ final class GalleryStore: ObservableObject {
         saveQueue.asyncAfter(deadline: .now() + 0.08, execute: task)
     }
     func cancelThemePreparation() { pendingThemePreparation?.cancel(); pendingThemePreparation = nil }
-    func saveNow(wait: Bool = false) {
+    func saveNow(wait: Bool = false) { persist(wait: wait, frameCandidate: nil) }
+    func commitFrameTheme(_ candidate: GalleryTheme) -> Bool {
+        if preview { theme = candidate; return true }
+        persist(wait: true, frameCandidate: candidate)
+        return saveStatus == L("已保存在本机")
+    }
+    private func persist(wait: Bool, frameCandidate: GalleryTheme?) {
         guard !preview, !deletingTheme else { return }
         pendingSave?.cancel(); pendingSave = nil; refreshEntry(); revision += 1
-        let version = revision, snapshot = theme, rows = library, id = selectedThemeID
+        let version = revision, snapshot = frameCandidate ?? theme, rows = library, id = selectedThemeID
         let destination = themeURL(id), root = self.root, cache = themeReads
         if selectionDefaults { UserDefaults.standard.set(id, forKey: "currentThemeID") }
         let write = {
             try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try ThemeFiles.save(snapshot, to: destination)
-            cache.remember(snapshot, at: destination)
+            if frameCandidate != nil { try CursorImages.validateResources(snapshot) }
+            let bytes = try ThemeFiles.encoded(snapshot)
             let row = ThemeLibrary.thumbnails(id: id, theme: snapshot, previous: rows.first { $0.id == id })
             var updatedRows = rows
             if let index = updatedRows.firstIndex(where: { $0.id == id }) { updatedRows[index] = row }
-            try ThemeLibrary.saveIndex(updatedRows, at: root.appendingPathComponent("themes.json"))
-            // Preserve compatibility with the previous single-theme location.
-            try Data(contentsOf: destination).write(to: root.appendingPathComponent("current.gallery"), options: .atomic)
+            let index = root.appendingPathComponent("themes.json")
+            let compatibility = root.appendingPathComponent("current.gallery")
+            if frameCandidate != nil {
+                // The theme file is the commit point. A failed write must
+                // leave the saved sequence and the editable draft intact.
+                let priorIndex = try ThemeFiles.libraryData(at: index)
+                let priorCopy = try ThemeFiles.libraryData(at: compatibility)
+                try ThemeLibrary.saveIndex(updatedRows, at: index)
+                do {
+                    try bytes.write(to: compatibility, options: .atomic)
+                    try bytes.write(to: destination, options: .atomic)
+                } catch {
+                    try? priorIndex.write(to: index, options: .atomic)
+                    try? priorCopy.write(to: compatibility, options: .atomic)
+                    throw error
+                }
+            } else {
+                try bytes.write(to: destination, options: .atomic)
+                try ThemeLibrary.saveIndex(updatedRows, at: index)
+                try bytes.write(to: compatibility, options: .atomic)
+            }
+            cache.remember(snapshot, at: destination)
             return row
         }
         if wait {
-            do { let row = try saveQueue.sync(execute: write); mergeThumbnails(row); saveStatus = L("已保存在本机") }
+            do {
+                let row = try saveQueue.sync(execute: write)
+                if let frameCandidate { theme = frameCandidate; refreshEntry() }
+                mergeThumbnails(row); saveStatus = L("已保存在本机")
+            }
             catch { saveStatus = L("保存失败"); message = error.localizedDescription }
         } else {
             saveQueue.async { [weak self] in
@@ -364,6 +528,13 @@ final class GalleryStore: ObservableObject {
     }
     func selectTheme(_ id: String, role: String? = nil, activate: Bool = false) {
         guard !importing, !activate || canSwitchTheme else { return }
+        if id != selectedThemeID || role != nil {
+            if hasFrameChanges {
+                confirmFrameChanges { [weak self] in self?.selectTheme(id, role: role, activate: activate) }
+                return
+            }
+            if frameDraft != nil { discardFrameChanges() }
+        }
         if id == selectedThemeID {
             if let role { selectedRole = role }
             if activate { applyCurrentTheme() }; return
@@ -376,7 +547,7 @@ final class GalleryStore: ObservableObject {
                 let theme = try cache.load(url, read: read)
                 // Preserve the legacy current-theme file without re-encoding
                 // all images and aliases when navigation did not edit them.
-                try Data(contentsOf: url, options: .mappedIfSafe).write(to: compatibility, options: .atomic)
+                try ThemeFiles.libraryData(at: url).write(to: compatibility, options: .atomic)
                 return theme
             }
             DispatchQueue.main.async {
@@ -387,7 +558,7 @@ final class GalleryStore: ObservableObject {
                 switch result {
                 case .success(let theme):
                     self.theme = theme; self.selectedThemeID = id
-                    self.selectedRole = role ?? theme.roles[0].id; self.selectedMotion = .normal
+                    self.selectedRole = role ?? theme.roles.first?.id ?? ""; self.selectedMotion = .normal
                     if self.selectionDefaults { UserDefaults.standard.set(id, forKey: "currentThemeID") }
                     if activate { self.applyCurrentTheme() }
                 case .failure(let error): self.message = error.localizedDescription
@@ -396,6 +567,9 @@ final class GalleryStore: ObservableObject {
         }
     }
     func loadLibraryTheme(_ id: String, completion: @escaping (Result<GalleryTheme, Error>) -> Void) {
+        guard library.contains(where: { $0.id == id }) else {
+            completion(.failure(ThemeError.invalid(L("找不到目标主题。")))); return
+        }
         if id == selectedThemeID { completion(.success(theme)); return }
         let url = themeURL(id), read = loadStoredTheme, cache = themeReads
         saveQueue.async {
@@ -429,15 +603,16 @@ final class GalleryStore: ObservableObject {
                     selected = row.id; rows = [row]
                 }
                 let index = root.appendingPathComponent("themes.json"), compatibility = root.appendingPathComponent("current.gallery")
-                let oldIndex = try Data(contentsOf: index), oldCompatibility = try Data(contentsOf: compatibility)
+                let oldIndex = try ThemeFiles.libraryData(at: index), oldCompatibility = try ThemeFiles.libraryData(at: compatibility)
                 let fallbackURL = root.appendingPathComponent("Themes/" + selected + ".gallery")
                 let createsFallback = !FileManager.default.fileExists(atPath: fallbackURL.path)
                 // Trash is recoverable through Finder. Keep its returned URL
                 // so a failed index write can also roll back the move.
                 let trashed = try trash(source)
                 do {
-                    if createsFallback { try ThemeFiles.save(next, to: fallbackURL) }
-                    try ThemeFiles.save(next, to: compatibility)
+                    let bytes = try ThemeFiles.encoded(next)
+                    if createsFallback { try bytes.write(to: fallbackURL, options: .atomic) }
+                    try bytes.write(to: compatibility, options: .atomic)
                     try ThemeLibrary.saveIndex(rows, at: index)
                 } catch {
                     try? oldIndex.write(to: index, options: .atomic)
@@ -454,7 +629,8 @@ final class GalleryStore: ObservableObject {
                 switch result {
                 case .success(let (next, selected, rows)):
                     self.library = rows; self.theme = next; self.selectedThemeID = selected
-                    if previousID == id { self.selectedRole = next.roles[0].id; self.selectedMotion = .normal }
+                    if previousID == id { self.selectedRole = next.roles.first?.id ?? ""; self.selectedMotion = .normal }
+                    if self.lastAppliedThemeID == id { self.lastAppliedThemeID = nil }
                     if self.selectionDefaults {
                         UserDefaults.standard.set(selected, forKey: "currentThemeID")
                         if UserDefaults.standard.string(forKey: "lastAppliedThemeID") == id { UserDefaults.standard.removeObject(forKey: "lastAppliedThemeID") }
@@ -474,7 +650,7 @@ final class GalleryStore: ObservableObject {
         let row = LibraryTheme(theme: theme)
         libraryRevision += 1
         library.append(row); self.theme = theme; selectedThemeID = row.id
-        selectedRole = theme.roles[0].id; selectedMotion = .normal; changed()
+        selectedRole = theme.roles.first?.id ?? ""; selectedMotion = .normal; changed()
     }
     func openTheme() {
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.item]; panel.allowsMultipleSelection = false; panel.canChooseDirectories = true
@@ -483,6 +659,11 @@ final class GalleryStore: ObservableObject {
     }
     func importURL(_ url: URL) {
         guard !importing, importReview == nil else { return }
+        if hasFrameChanges {
+            confirmFrameChanges { [weak self] in self?.importURL(url) }
+            return
+        }
+        if frameDraft != nil { discardFrameChanges() }
         let ext = url.pathExtension.lowercased()
         let directory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
         guard directory || ["gallery", "cape", "zip", "exe", "inf", "cur", "ani"].contains(ext) else { message = L("请选择主题文件、CUR／ANI 光标、素材文件夹、INF、ZIP 或 EXE 安装器。"); return }
@@ -526,9 +707,9 @@ final class GalleryStore: ObservableObject {
         let rows = library, root = self.root, index = indexURL
         saveQueue.async { [weak self] in
             let result = Result { () -> [LibraryTheme] in
-                let oldIndex = try Data(contentsOf: index)
+                let oldIndex = try ThemeFiles.libraryData(at: index)
                 let compatibility = root.appendingPathComponent("current.gallery")
-                let oldCurrent = try? Data(contentsOf: compatibility)
+                let oldCurrent = try? ThemeFiles.libraryData(at: compatibility)
                 var created: [URL] = [], added: [LibraryTheme] = []
                 do {
                     for (theme, row) in imports {
@@ -537,7 +718,7 @@ final class GalleryStore: ObservableObject {
                         added.append(ThemeLibrary.thumbnails(id: row.id, theme: theme, previous: nil))
                     }
                     try ThemeLibrary.saveIndex(rows + added, at: index)
-                    try Data(contentsOf: created[0]).write(to: compatibility, options: .atomic)
+                    try ThemeFiles.libraryData(at: created[0]).write(to: compatibility, options: .atomic)
                     return added
                 } catch {
                     for url in created { try? FileManager.default.removeItem(at: url) }
@@ -551,7 +732,7 @@ final class GalleryStore: ObservableObject {
                 switch result {
                 case .success(let added):
                     self.library = rows + added; self.theme = imports[0].0; self.selectedThemeID = added[0].id
-                    self.selectedRole = self.theme.roles[0].id; self.selectedMotion = .normal; self.saveStatus = L("已保存在本机")
+                    self.selectedRole = self.theme.roles.first?.id ?? ""; self.selectedMotion = .normal; self.saveStatus = L("已保存在本机")
                     if self.selectionDefaults { UserDefaults.standard.set(added[0].id, forKey: "currentThemeID") }
                     self.message = L("已导入所选 \(added.count) 套主题。")
                 case .failure(let error): self.message = error.localizedDescription; self.saveStatus = L("导入失败")
@@ -560,17 +741,24 @@ final class GalleryStore: ObservableObject {
         }
     }
     func setThemeScale(_ value: Double) {
-        guard value.isFinite else { return }
+        guard canEditSize, value.isFinite else { return }
         let value = themeScaleLimits.clamp(value)
         guard theme.pointerScale != value else { return }
         theme.pointerScale = value
-        // Browsing another collection must not resize the applied theme.
-        if runtime.enabled && activeThemeID == selectedThemeID { runtime.setScale(value) }
         changed()
     }
     var themeScaleLimits: CursorScaleLimits { CursorScaleLimits(roles: theme.roles, appearance: theme.appearance, themeScale: theme.pointerScale) }
     func roleScaleLimits(_ id: String) -> CursorScaleLimits {
         CursorScaleLimits(roles: theme.roles, appearance: theme.appearance, themeScale: theme.pointerScale, roleID: id)
+    }
+    func addRole(name: String, clips: [Motion: CursorClip], to themeID: String) throws -> String {
+        guard selectedThemeID == themeID, !importing else {
+            throw ThemeError.invalid(L("浏览的主题已改变，请重新打开映射窗口。"))
+        }
+        guard canEditMapping else { throw ThemeError.invalid(L("请先停用主题，再编辑映射。")) }
+        let id = try theme.addUnassignedRole(name: name, clips: clips)
+        saveNow()
+        return id
     }
     func applyMapping(_ mapping: ThemeMapping, to themeID: String, deleteUnused: Bool) throws {
         guard selectedThemeID == themeID, !importing else {
@@ -579,46 +767,53 @@ final class GalleryStore: ObservableObject {
         guard canEditMapping else { throw ThemeError.invalid(L("请先停用主题，再编辑映射。")) }
         let updated = try mapping.applying(to: theme, deleteUnused: deleteUnused)
         guard updated != theme else { return }
+        let material = theme.settingsFamily(selectedRole)
         theme = updated
-        if !theme.roles.contains(where: { $0.id == selectedRole }) { selectedRole = theme.roles[0].id }
+        selectedRole = theme.roles.first(where: { theme.settingsFamily($0.id) == material })?.id ?? theme.roles.first?.id ?? ""
         changed(); saveNow()
     }
     func setRoleScale(_ value: Double, for identifier: String? = nil) {
-        guard value.isFinite, let index = theme.roles.firstIndex(where: { $0.id == (identifier ?? selectedRole) }) else { return }
-        let family = theme.roleFamily(theme.roles[index].id), value = roleScaleLimits(theme.roles[index].id).clamp(value)
-        guard theme.roles.contains(where: { theme.roleFamily($0.id) == family && $0.scale != value }) else { return }
-        for i in theme.roles.indices where theme.roleFamily(theme.roles[i].id) == family { theme.roles[i].scale = value }
-        if activeThemeID == selectedThemeID { runtime.setRoleScale(value, for: theme.roles[index].id) }
+        guard canEditSize, value.isFinite, let index = theme.roles.firstIndex(where: { $0.id == (identifier ?? selectedRole) }) else { return }
+        let family = theme.settingsFamily(theme.roles[index].id), value = roleScaleLimits(theme.roles[index].id).clamp(value)
+        guard theme.roles.contains(where: { theme.settingsFamily($0.id) == family && $0.scale != value }) else { return }
+        theme.updateRoleSettings(for: theme.roles[index].id) { $0.scale = value }
         changed()
     }
     func setRoleIdleDelay(_ value: Double?, for identifier: String) {
         guard value == nil || (value!.isFinite && (1...600).contains(value!)) else { return }
-        let family = theme.roleFamily(identifier)
-        guard theme.roles.contains(where: { theme.roleFamily($0.id) == family && $0.idleDelayOverride != value }) else { return }
-        for i in theme.roles.indices where theme.roleFamily(theme.roles[i].id) == family { theme.roles[i].idleDelayOverride = value }
+        let family = theme.settingsFamily(identifier)
+        guard theme.roles.contains(where: { theme.settingsFamily($0.id) == family && $0.idleDelayOverride != value }) else { return }
+        theme.updateRoleSettings(for: identifier) { $0.idleDelayOverride = value }
         if activeThemeID == selectedThemeID { runtime.setRoleIdleDelay(value, for: identifier) }
         changed()
     }
     func setDefaultIdleDelay(_ value: Double) {
-        guard !editingActiveTheme, value.isFinite else { return }
+        guard canEditThemeDefaults, value.isFinite else { return }
         let delay = min(600, max(1, value.rounded()))
         guard theme.idleDelay != delay else { return }
         theme.idleDelay = delay; changed()
     }
     func setAppearance(_ value: CursorAppearance) {
-        guard !editingActiveTheme, theme.appearance != value else { return }
+        guard canEditThemeDefaults, theme.appearance != value else { return }
         theme.appearance = value; changed()
     }
-    func setUsesNative(_ value: Bool) {
-        guard !editingActiveTheme, let index = roleIndex else { return }
-        let family = theme.roleFamily(theme.roles[index].id)
-        for i in theme.roles.indices where theme.roleFamily(theme.roles[i].id) == family { theme.roles[i].usesNative = value }
+    func setIdleEnabled(_ value: Bool) {
+        guard canEditThemeDefaults, theme.idleEnabled != value else { return }
+        theme.idleEnabled = value; changed()
+    }
+    func setClickEnabled(_ value: Bool) {
+        guard canEditThemeDefaults, theme.clickEnabled != value else { return }
+        theme.clickEnabled = value; changed()
+    }
+    func setAppExcluded(_ id: String, excluded: Bool) {
+        guard canEditThemeDefaults, theme.excludedBundleIDs.contains(id) != excluded else { return }
+        if excluded { theme.excludedBundleIDs.append(id) }
+        else { theme.excludedBundleIDs.removeAll { $0 == id } }
         changed()
     }
-    func useTemplate(_ role: CursorRole, sourceName: String) {
-        guard !editingActiveTheme else { return }
-        do { try ThemeLibrary.applyTemplate(role, sourceName: sourceName, to: selectedRole, in: &theme); changed() }
-        catch { message = error.localizedDescription }
+    func setPixelArt(_ value: Bool) {
+        guard !editingActiveTheme, theme.appearance.pixelArt != value else { return }
+        theme.appearance.pixelArt = value; changed()
     }
     func exportTheme(cape: Bool = false) { exportTheme(selectedThemeID, cape: cape) }
     func exportTheme(_ id: String, cape: Bool = false) {
@@ -644,7 +839,7 @@ final class GalleryStore: ObservableObject {
         let rows = library, destination = themeURL(id), index = indexURL, read = loadStoredTheme
         saveQueue.async { [weak self] in
             let result = Result { () -> LibraryTheme in
-                let original = try Data(contentsOf: destination), originalIndex = try Data(contentsOf: index)
+                let original = try ThemeFiles.libraryData(at: destination), originalIndex = try ThemeFiles.libraryData(at: index)
                 var theme = try read(destination); theme.name = name
                 let row = ThemeLibrary.thumbnails(id: id, theme: theme, previous: rows.first { $0.id == id })
                 var updated = rows
@@ -670,28 +865,34 @@ final class GalleryStore: ObservableObject {
             }
         }
     }
-    func importFrames(append: Bool) {
-        guard !editingActiveTheme else { return }
+    @discardableResult
+    func importFrames(appendingAt selected: Int? = nil) -> Int? {
+        guard canEditFrames else { return nil }
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.image, .data]; panel.allowsMultipleSelection = true
         panel.message = L("选择 PNG 帧序列、GIF、CUR 或 ANI；多文件按文件名排序。")
-        guard panel.runModal() == .OK else { return }
+        guard panel.runModal() == .OK else { return nil }
         do {
-            let clips = try panel.urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }.map { try AnimationImport.read($0) }
-            guard let first = clips.first, let index = roleIndex else { return }
-            let newFrames = clips.flatMap(\.frames)
-            let old = clip ?? theme.roles[index].clip(.normal)!
-            var result = append ? old : CursorClip(frames: [], frameDuration: first.frameDuration,
-                width: old.width, height: old.height, hotX: old.hotX, hotY: old.hotY)
-            if !append, let ext = panel.urls.first?.pathExtension.lowercased(), ext == "cur" || ext == "ani" {
-                result.hotX = first.hotX / first.width * old.width
-                result.hotY = first.hotY / first.height * old.height
+            guard let index = roleIndex else { return nil }
+            if let selected, let existing = framePreviewClip {
+                let result = try AnimationImport.sequence(panel.urls, appendingTo: existing)
+                return editFrames(.append(Array(result.frames.dropFirst(existing.frames.count))), at: selected)
             }
-            result.frames = (append ? old.frames : []) + newFrames
+            guard selected == nil, clip == nil else { return nil }
+            var result = try AnimationImport.sequence(panel.urls)
+            let firstURL = panel.urls.min { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            let cursor = ["cur", "ani"].contains(firstURL?.pathExtension.lowercased() ?? "")
+            if let normal = theme.roles[index].clip(.normal) {
+                result.hotX = cursor ? result.hotX / result.width * normal.width : normal.hotX
+                result.hotY = cursor ? result.hotY / result.height * normal.height : normal.hotY
+                result.width = normal.width
+                result.height = normal.height
+            }
             try result.validate()
-            let family = theme.roleFamily(theme.roles[index].id)
-            for i in theme.roles.indices where theme.roleFamily(theme.roles[i].id) == family { theme.roles[i].clips[selectedMotion.rawValue] = result }
+            let key = selectedMotion.rawValue
+            theme.updateRoleSettings(for: theme.roles[index].id) { $0.clips[key] = result }
             changed()
-        } catch { message = error.localizedDescription }
+            return 0
+        } catch { message = error.localizedDescription; return nil }
     }
     func resetDemo() { installTheme(Demo.makeTheme()) }
 }

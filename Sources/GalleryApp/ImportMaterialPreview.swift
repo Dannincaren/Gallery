@@ -132,7 +132,7 @@ struct ImportMaterialPreview: View {
                 Image(decorative: image, scale: 1).resizable().interpolation(smoothEdges ? .high : .none)
                     .aspectRatio(clip.width / clip.height, contentMode: .fit).padding(20)
             } else if failed {
-                Label(L("无法预览此素材"), systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.secondary)
+                Label { Text(L("无法预览此素材")).foregroundStyle(.secondary) } icon: { WarningTriangle() }.font(.callout)
             } else { ProgressView().controlSize(.small) }
         }
         .frame(height: 176)

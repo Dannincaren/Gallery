@@ -21,8 +21,9 @@ cap or change permissions.
    backoff. Successful confirmation cancels its timer. It does not pull scene
    polling, full rendering or watchdog work into that retry cadence. Mouse-up
    reconciliation remains active during pending confirmation. Mission Control
-   and editor-corner paths, which do not perform recognition, do not poll for
-   impossible acknowledgments; their existing animation timers remain active.
+   skips recognition and confirmation polling while keeping animation timers
+   active. The editor follows the same cursor recognition and confirmation
+   path as other windows, including at resize corners.
 3. **Movement and raster reuse.** Keep every input sample for activity, role
    recognition and shake detection. Shake image updates use the existing frame
    timer rather than rendering for each movement event. Accepted button edges

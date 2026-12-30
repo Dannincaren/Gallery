@@ -16,10 +16,13 @@ import GalleryCore
         defaults.removePersistentDomain(forName: Bundle.main.bundleIdentifier!)
         let fixture = try! Self.prepare(root)
         defaults.set(fixture.current, forKey: "currentThemeID")
-        defaults.set(scenario == "missing-last" ? UUID().uuidString : fixture.last, forKey: "lastAppliedThemeID")
+        if scenario != "never-used" {
+            defaults.set(scenario == "missing-last" ? UUID().uuidString : fixture.last, forKey: "lastAppliedThemeID")
+        }
         defaults.set(scenario != "no-auto", forKey: "applyAtLaunch")
         defaults.set(scenario != "keep-dock", forKey: "hideDockIconWhileRunning")
         defaults.set(true, forKey: "shakeToLocate")
+        if scenario == "keep-dock" { defaults.set(true, forKey: "fastClickFeedback") }
         let runtime = CursorRuntime(); runtime.hasRecovery = scenario == "recovery"
         let store = GalleryStore(rootURL: root, runtime: runtime, manageApplicationLifecycle: true)
         _store = StateObject(wrappedValue: store)
@@ -40,9 +43,9 @@ import GalleryCore
                     }
                     try Self.check(NSApp.isRunning, "Application did not finish launching")
                     if scenario == "late-binding" || scenario == "pending-document" { bridge.store = store }
-                    let applies = !["no-auto", "recovery", "pending-document"].contains(scenario)
-                    let expectedID = scenario == "missing-last" ? fixture.current : fixture.last
-                    let expectedName = scenario == "missing-last" ? "Browsing" : "Previously active"
+                    let applies = !["no-auto", "missing-last", "never-used", "recovery", "pending-document"].contains(scenario)
+                    let expectedID = fixture.last
+                    let expectedName = "Previously active"
                     let hidden = applies && scenario != "keep-dock"
                     let policy: NSApplication.ActivationPolicy = hidden ? .accessory : .regular
                     for _ in 0..<100 {
@@ -52,7 +55,13 @@ import GalleryCore
                     try Self.check(!store.importing && runtime.enabled == applies, "Automatic application did not run without an editor window")
                     try Self.check(runtime.starts == (applies ? [expectedName] : []), "Wrong or duplicate startup theme")
                     try Self.check(!applies || store.activeThemeID == expectedID, "Previously active theme was not restored")
+                    try Self.check(store.selectedThemeID == fixture.current || scenario == "pending-document",
+                                   "Launch replaced the theme being browsed")
                     try Self.check(runtime.shakeEnabled, "Startup observers were not configured")
+                    let optedIn = scenario == "keep-dock"
+                    try Self.check(runtime.fastClickFeedback == optedIn, "Click feedback preference was not applied at launch")
+                    store.preferences.fastClickFeedback.toggle()
+                    try Self.check(runtime.fastClickFeedback != optedIn, "Click feedback did not change live")
                     if scenario == "pending-document" {
                         try Self.check(store.theme.name == "Imported at launch" && store.library.count == 3, "Startup dropped the pending document")
                     }
@@ -67,6 +76,15 @@ import GalleryCore
                     try await Task.sleep(nanoseconds: 250_000_000)
                     try Self.check(runtime.starts == (applies ? [expectedName] : []), "Reopening restarted automatic application")
                     try Self.check(NSApp.activationPolicy() == policy, "Reopening changed Dock visibility")
+                    if scenario == "no-auto" {
+                        store.applyLastUsedTheme()
+                        for _ in 0..<100 where store.importing { try await Task.sleep(nanoseconds: 20_000_000) }
+                        try Self.check(runtime.starts == ["Previously active"] && store.activeThemeID == fixture.last,
+                                       "Menu applied the wrong theme")
+                        try Self.check(store.selectedThemeID == fixture.current && store.theme.name == "Browsing",
+                                       "Menu changed the theme being edited")
+                        print("PASS menu resumes the last successful theme without changing the editor")
+                    }
                     let result: [String: Any] = ["scenario": scenario, "starts": runtime.starts, "dockHidden": hidden,
                         "editorWindows": NSApp.windows.filter { $0.canBecomeMain }.count, "passed": true]
                     try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys]).write(to: root.appendingPathComponent("startup-result.json"))

@@ -6,11 +6,92 @@ struct MappingHarness {
     static func check(_ condition: Bool, _ message: String) throws {
         if !condition { throw ThemeError.invalid(message) }
     }
+    static func checkNewRole(_ root: URL) throws {
+        let store = GalleryStore(rootURL: root)
+        store.saveNow(wait: true)
+        let themeID = store.selectedThemeID
+        let original = store.theme
+        let initial = ThemeMapping.draft(for: original)
+        let draft = ThemeMappingDraft(theme: original)
+        let native = "com.apple.coregraphics.Arrow"
+        draft.bind(nil, to: native)
+        let beforeAdd = draft.mapping.bindings
+        let clip = original.roles[0].clip(.normal)!
+        let url = root.appendingPathComponent("frame2.png"), other = root.appendingPathComponent("frame10.png")
+        try clip.frames[0].write(to: url)
+        try original.roles.last!.clip(.normal)!.frames[0].write(to: other)
+        let sequence = try AnimationImport.sequence([other, url])
+        let firstImage = try AnimationImport.read(url).frames[0]
+        try check(sequence.frames.count == 2 && sequence.frames[0] == firstImage, "Import order changed")
+        let appended = try AnimationImport.sequence([other], appendingTo: sequence)
+        try check(appended.frames.count == 3 && appended.width == sequence.width, "Append lost prior frames")
+        for invalid: [Motion: CursorClip] in [[:], [.idle: CursorClip(frames: [])], [.normal: CursorClip(frames: [])]] {
+            do {
+                _ = try store.addRole(name: "Incomplete", clips: invalid, to: themeID)
+                throw NSError(domain: "Accepted invalid clips", code: 1)
+            } catch is ThemeError {}
+        }
+        try check(store.theme == original, "A failed import changed the theme")
+        for state in Motion.allCases where state != .normal {
+            var isolated = original
+            let newID = try isolated.addUnassignedRole(name: state.rawValue, clips: [state: sequence])
+            let added = isolated.mapping!.sources.last!
+            try check(added.id == newID && added.clip(state) == sequence && added.clip(.normal) == nil
+                      && added.previewClip == sequence && added.clips.count == 1, "Unexpected synthetic normal or lost animation")
+            try isolated.validate()
+        }
+        let clips = Dictionary(uniqueKeysWithValues: Motion.allCases.map { ($0, $0 == .normal ? sequence : clip) })
+        let id = try store.addRole(name: "  Sample  ", clips: clips, to: themeID)
+        let role = store.theme.mapping!.sources.last!
+        try check(!id.isEmpty && role.name == "Sample" && role.clips.count == 5 && role.id == id &&
+                  store.theme.roles == original.roles && store.theme.mapping?.bindings == initial.bindings &&
+                  store.theme.editorRoleGroups.last?.destinations.isEmpty == true, "New role stole existing slots")
+        draft.includeImportedSource(role)
+        draft.focus(id)
+        try check(draft.focusRequest?.sourceID == id && draft.mapping.bindings == beforeAdd, "Import lost an open draft")
+        draft.undo()
+        try check(draft.mapping.sources.last == role && draft.mapping.bindings == initial.bindings, "Undo deleted an imported role")
+        draft.redo()
+        try check(draft.mapping.sources.last == role && draft.mapping.bindings == beforeAdd, "Redo lost imported material")
+        draft.bind(RoleMappingChoice(sourceID: id), to: native)
+        try store.applyMapping(draft.mapping, to: themeID, deleteUnused: false)
+        let second = try store.addRole(name: "Sample", clips: [.normal: clip], to: themeID)
+        try check(second != id, "Duplicate display name reused the ID")
+        store.saveNow(wait: true)
+        let saved = try ThemeFiles.load(root.appendingPathComponent("Themes/" + themeID + ".gallery"))
+        try check(saved == store.theme && saved.mapping?.bindings[native]?.sourceID == id &&
+                  saved.roles.first(where: { $0.id == native })?.clips == role.clips && saved.mapping?.unusedSources.last?.id == second,
+                  "Adding another role did not preserve the assigned role")
+        try check(saved.mapping?.restoringImportBindings.bindings == initial.restoringImportBindings.bindings,
+                  "Adding a role changed import defaults")
+        store.selectedRole = native
+        store.selectedMotion = .normal
+        let old = store.clip!
+        store.edit { $0.hotX = 12; $0.hotY = 7 }
+        store.edit { $0.width = 6; $0.hotX = 5 }
+        store.edit { $0.loopOverride = false; $0.frameDuration = 0.125 }
+        store.undoGeometry()
+        try check(store.clip?.hotX == 12 && store.clip?.width == old.width, "Width undo lost the clamped hotspot")
+        store.selectedMotion = .press
+        try check(!store.canUndoGeometry, "Undo crossed a motion boundary")
+        store.selectedMotion = .normal
+        store.undoGeometry()
+        try check(!store.canUndoGeometry && store.clip?.hotX == old.hotX && store.clip?.hotY == old.hotY
+                  && store.clip?.loopOverride == false && store.clip?.frameDuration == 0.125, "Undo affected playback")
+        store.saveNow(wait: true)
+        let restored = try ThemeFiles.load(root.appendingPathComponent("Themes/" + themeID + ".gallery"))
+        try check(restored.roles.first(where: { $0.id == native })?.clip(.normal)?.loops(in: .normal) == false
+                  && restored.mapping?.sources.first(where: { $0.id == id })?.clip(.normal)?.loopOverride == false,
+                  "Loop setting did not survive saving both role and material")
+        print("PASS independent motion import, geometry undo and saved loop settings")
+        print("PASS new roles, animated states, ordered import, open-draft focus and restoration")
+    }
     static func main() async {
         _ = NSApplication.shared; NSApp.setActivationPolicy(.prohibited)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("gallery-mapping-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         do {
+            try checkNewRole(root.appendingPathComponent("NewRole"))
             let text = "com.apple.coregraphics.IBeam", vertical = "com.apple.cursor.26"
             var theme = Demo.makeTheme()
             var source = theme.roles.first { $0.id == text }!
@@ -21,14 +102,20 @@ struct MappingHarness {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let row = LibraryTheme(theme: theme)
             var otherTheme = theme; otherTheme.name = "Independent mapping"
+            otherTheme.excludedBundleIDs = ["test.existing"]
             let otherRow = LibraryTheme(theme: otherTheme)
             try ThemeFiles.save(theme, to: folder.appendingPathComponent(row.id + ".gallery"))
             try ThemeFiles.save(otherTheme, to: folder.appendingPathComponent(otherRow.id + ".gallery"))
             try ThemeLibrary.saveIndex([row, otherRow], at: root.appendingPathComponent("themes.json"))
             let store = GalleryStore(rootURL: root)
             let draft = ThemeMappingDraft(theme: theme), choice = RoleMappingChoice(sourceID: text)
+            try check(!draft.canSave, "Unchanged mapping enabled Save")
+            draft.bind(nil, to: text)
+            try check(draft.hasChanges && !draft.canSave, "An empty mapping enabled Save")
+            draft.undo()
+            try check(!draft.canSave && !draft.hasChanges, "Undo did not disable Save")
             draft.bind(choice, to: vertical)
-            try check(draft.hasChanges, "Mapping draft did not record a binding")
+            try check(draft.canSave, "A valid change did not enable Save")
             let mappingBeforeFocus = draft.mapping
             draft.focus(text)
             let firstRequest = draft.focusRequest
@@ -37,26 +124,40 @@ struct MappingHarness {
             let validRequest = draft.focusRequest
             draft.focus("missing-source")
             try check(draft.focusRequest == validRequest && draft.mapping == mappingBeforeFocus, "Invalid focus changed the draft")
-            var selection = MappingSelection()
-            try check(selection.selectSource(choice) == nil && selection.source == choice && selection.native == nil, "Source-first selection failed")
-            try check(selection.selectNative(vertical) == choice && selection.native == nil && selection.source == nil, "Pairing did not consume selection")
-            _ = selection.selectNative(vertical)
-            try check(selection.native == vertical && selection.source == nil, "Native selection highlighted both sides")
-            _ = selection.selectNative(vertical)
-            try check(selection.native == nil && selection.source == nil, "Native second-click did not deselect")
-            _ = selection.selectSource(choice); _ = selection.selectSource(choice)
-            try check(selection.native == nil && selection.source == nil, "Source second-click did not deselect")
-            _ = selection.selectNative(vertical)
-            try check(selection.selectSource(choice) == vertical && selection.native == nil && selection.source == nil, "Native-first pairing did not clear selection")
+            let catalog = MappingNativeRole.all
+            let ids = Set(ThemeMapping.nativeRoles.map(\.id))
+            try check(Set(catalog.map(\.id)) == ids && catalog.count == ids.count, "Grouped picker omitted or duplicated a native slot")
+            let art = draft.arts[0]
+            let options = draft.choices(art, MappingQuery(""))
+            try check(Set(options.selected.map(\.id)) == Set([text, vertical])
+                      && Set(options.remaining.flatMap { $0.items.map(\.id) }) == ids.subtracting([text, vertical]),
+                      "Selected slots must only appear in the first section")
+            for query in ["竖排", "shupai", "vertical"] {
+                try check(draft.choices(art, MappingQuery(query)).selected.contains { $0.id == vertical }
+                          && draft.visible(MappingQuery(query)).contains { $0.id == text },
+                          "Search failed for native name / grouping: " + query)
+            }
+            try check(!draft.choices(art, MappingQuery("poniting")).remaining.flatMap(\.items).filter { $0.short == "13" }.isEmpty,
+                      "Fuzzy matching ignored transposed English letters")
+            draft.toggle(catalog.first { $0.id == vertical }!, in: art)
+            try check(draft.mapping.bindings[vertical] == nil, "The picker did not remove a selected role")
+            draft.undo()
+            try check(draft.canRedo && draft.mapping == mappingBeforeFocus && draft.notice?.role?.id == vertical, "Undo did not restore the correct icon")
+            draft.redo()
+            try check(!draft.canRedo && draft.mapping.bindings[vertical] == nil, "Redo did not remove the restored icon")
+            draft.undo()
+            draft.bind(choice, to: "com.apple.cursor.11")
+            try check(!draft.canRedo, "A new action did not invalidate redo")
+            draft.undo()
             let changedMapping = draft.mapping
             try check(draft.canUndo, "Binding did not enable undo")
             draft.undo()
             try check(draft.mapping == draft.initial && !draft.canUndo, "Undo did not restore the initial binding")
             draft.bind(choice, to: vertical)
             draft.restoreImportDefaults()
-            try check(draft.mapping == draft.importDefaults, "Import reset used current edited destinations")
+            try check(draft.mapping == draft.importDefaults && !draft.canSave, "Import reset used current edited destinations")
             draft.undo()
-            try check(draft.mapping == changedMapping, "Import reset could not be undone")
+            try check(draft.mapping == changedMapping && draft.canSave, "Import reset could not be undone")
             try check(MappingSavePrompt.first(for: draft.mapping) == .native, "Unpaired roles did not receive the first confirmation")
             try check(MappingSavePrompt.afterNative(for: draft.mapping) == nil, "Fully-used materials asked for deletion")
             var all = draft.mapping
@@ -75,7 +176,50 @@ struct MappingHarness {
             kept.mapping?.sources.append(extra)
             try check(kept.editorRoleGroups.last?.source.name == "Retained source" && kept.editorRoleGroups.last?.destinations.isEmpty == true,
                       "Sidebar lost an unassigned source")
-            let untouched = store.theme.roles.first { $0.id == vertical }!
+            var reordered = kept
+            var nativeOnly = source
+            nativeOnly.usesNative = true
+            var alias = source
+            alias.id = "com.apple.cursor.1"
+            let verticalRole = kept.roles.first { $0.id == vertical }!
+            reordered.roles = [nativeOnly, verticalRole, alias, source]
+            reordered.mapping?.sources.reverse()
+            let ordered = reordered.editorRoleGroups
+            try check(ordered.map(\.id) == [extra.id, source.id] && ordered[0].destinations.isEmpty &&
+                      ordered[1].destinations.map(\.id) == [vertical, alias.id],
+                      "Role grouping lost source order or the first custom destination of an alias")
+            let libraryRoles = LibraryTheme(theme: reordered).roles
+            try check(libraryRoles.count == 1 && libraryRoles[0].name == source.name,
+                      "Library summary did not preserve the shared source name")
+            print("PASS source ordering, native-only alias fallback and shared library summary")
+            var old = store.theme
+            for i in old.roles.indices { old.roles[i].usesNative = true }
+            let legacy = ThemeMappingDraft(theme: old)
+            try check(legacy.mapping.bindings.isEmpty && !legacy.canSave && legacy.arts.count == 1
+                      && old.editorRoleGroups[0].destinations.isEmpty, "Native-only archive showed a false pairing")
+            legacy.bind(choice, to: vertical)
+            let restored = try legacy.mapping.applying(to: old, deleteUnused: false)
+            try check(restored.roles.allSatisfy { !$0.usesNative } && restored.mapping?.bindings[vertical] == choice
+                      && old.roles.allSatisfy(\.usesNative), "Re-pairing a legacy material did not restore the custom cursor")
+            var mixed = old
+            mixed.roles[mixed.roles.firstIndex(where: { $0.id == vertical })!].usesNative = false
+            let partial = ThemeMapping.draft(for: mixed)
+            try check(partial.bindings == [vertical: choice] && !partial.sources[0].usesNative,
+                      "A native-only slot hid another active pairing")
+            var mixedVariants = store.theme
+            let assignments = mixedVariants.mapping?.bindings
+            var imported = source.clip(.normal)!
+            imported.hotX = 8
+            try ThemeLibrary.addVariant(imported, name: "Other", for: .normal, to: vertical, in: &mixedVariants)
+            try check(mixedVariants.mapping?.bindings == assignments && mixedVariants.roles.allSatisfy {
+                $0.clip(.normal) == imported && $0.scale == source.scale &&
+                $0.variants["normal"]?.contains(where: { $0.clip == source.clip(.normal) }) == true &&
+                $0.variants["normal"]?.contains(where: { $0.id == "alternate" }) == true
+            }, "New variant lost a pairing, scale, original clip or existing variant")
+            try check(mixedVariants.mapping?.sources.first?.variants == mixedVariants.roles.first?.variants,
+                      "New variant did not reach the mapped source")
+            print("PASS Save availability, legacy native slots and non-destructive cross-theme variants")
+            let openDraft = ThemeMappingDraft(theme: store.theme)
             store.selectedRole = text; store.selectedMotion = .normal
             store.setRoleScale(1.65); store.setRoleIdleDelay(43, for: text)
             store.edit { $0.hotX = 7; $0.frameDuration = 0.19 }
@@ -83,30 +227,75 @@ struct MappingHarness {
             store.selectedMotion = .press
             store.edit { $0.frames.reverse(); $0.hotY = 7 }
             store.selectedMotion = .hold; store.removeClip()
-            store.setUsesNative(true)
-            try check(store.theme.roles.first { $0.id == vertical } == untouched,
-                      "Changing text size, hotspot, idle, phase, variant or native mode changed vertical text")
-            let aliases = store.theme.roles.filter { store.theme.roleFamily($0.id) == text }
-            try check(aliases.count > 1 && aliases.allSatisfy { $0.scale == 1.65 && $0.usesNative && $0.clip(.hold) == nil }, "True system aliases stopped syncing")
+            let shared = store.theme.roles.first { $0.id == text }!
+            func matches(_ role: CursorRole) -> Bool {
+                role.scale == shared.scale && role.clips == shared.clips && role.variants == shared.variants
+                    && role.selectedVariants == shared.selectedVariants && role.usesNative == shared.usesNative
+                    && role.idleDelayOverride == shared.idleDelayOverride
+            }
+            try check(shared.scale == 1.65 && shared.idleDelayOverride == 43 && !shared.usesNative && shared.clip(.hold) == nil
+                      && shared.selectedVariants["normal"] == "alternate" && shared.clip(.press)?.hotY == 7
+                      && store.theme.roles.allSatisfy(matches), "Mapped destinations and their aliases diverged")
+            try check(matches(openDraft.resolved(for: store.theme).sources[0]) && matches(store.theme.mapping!.sources[0]),
+                      "An open mapping window missed a sidebar version or artwork edit")
             store.saveNow(wait: true)
             let reopened = GalleryStore(rootURL: root)
-            try check(reopened.theme.roles.first { $0.id == vertical } == untouched && reopened.theme.mapping == draft.mapping,
-                      "Mapped copies or the material shelf did not persist")
-            print("PASS mapping selection, save-confirmation order, independent horizontal/vertical text edits, aliases and saved sources")
+            reopened.saveNow(wait: true)
+            try check(reopened.theme.roles.allSatisfy(matches) && matches(reopened.theme.mapping!.sources[0]),
+                      "Shared settings failed to reopen")
+            print("PASS grouped search, toggle, undo/redo, save prompts, shared animation, sizes, aliases and variants")
+            reopened.applyLastUsedTheme()
+            try check(!reopened.runtime.enabled && !reopened.importing, "Menu applied an unused theme")
+            reopened.selectedRole = text
+            reopened.selectedMotion = .normal
+            guard let removing = reopened.requestVariantDeletion() else { throw ThemeError.invalid("Missing deletion request") }
+            try check(removing.preview == reopened.clip?.frames.first && removing.name == "Alternate",
+                      "Deletion did not capture the displayed variant")
+            reopened.selectedMotion = .press
+            try check(!reopened.deleteVariant(removing) && reopened.theme == store.theme, "Stale confirmation removed a variant")
+            reopened.selectedMotion = .normal
+            try check(reopened.deleteVariant(removing) && reopened.requestVariantDeletion() == nil, "Failed to protect last variant")
+            try check(!reopened.deleteVariant(removing) && reopened.theme.roles.allSatisfy {
+                $0.selectedVariants["normal"] != "alternate" && $0.variants["normal"]?.count == 1 &&
+                $0.variants["normal"]?.first?.id != "alternate" && $0.clip(.press) == shared.clip(.press) &&
+                $0.variants == reopened.theme.mapping?.sources.first?.variants
+            }, "Deletion lost a separate motion or a shared assignment")
+            try reopened.theme.validate()
+            reopened.saveNow(wait: true)
+            let remaining = try ThemeFiles.load(folder.appendingPathComponent(row.id + ".gallery"))
+            try check(remaining == reopened.theme, "Deleted variant returned after reopening")
+            let basis = reopened.clip!
+            try check(reopened.editFrames(.duplicate, at: 0) == 1 && reopened.theme == remaining &&
+                      reopened.requestVariantDeletion() == nil && reopened.saveFrameChanges(), "Frame draft leaked to a shared theme")
+            let paired = try ThemeFiles.load(folder.appendingPathComponent(row.id + ".gallery"))
+            try check(paired.roles.allSatisfy {
+                $0.clip(.normal)?.originalFrames == basis.frames &&
+                $0.clip(.normal)?.frameNumber(at: 1) == FrameNumber(1, copy: 1) &&
+                $0.clip(.normal) == paired.mapping?.sources.first?.clip(.normal) &&
+                $0.variants["normal"]?.first?.clip == $0.clip(.normal)
+            }, "Frame history or numbers diverged across shared aliases and versions")
+            print("PASS shared mapped source, alias and variant frame history")
+            var implicit = source
+            try check(implicit.removeCurrentVariant(for: .normal) && implicit.clip(.normal) == alternate &&
+                      !implicit.removeCurrentVariant(for: .normal), "Implicit legacy version was not protected")
+            print("PASS variant preview, stale confirmation, last version, legacy roles, aliases and persistence")
             var precise = ThemeMapping.draft(for: store.theme)
             for id in ["com.apple.cursor.17", "com.apple.cursor.18", "com.apple.cursor.11", "com.apple.cursor.12", "com.apple.cursor.2", "com.apple.cursor.13"] {
                 precise.bindings[id] = choice
             }
             try store.applyMapping(precise, to: row.id, deleteUnused: false)
             for (left, right) in [("com.apple.cursor.17", "com.apple.cursor.18"), ("com.apple.cursor.11", "com.apple.cursor.12"), ("com.apple.cursor.2", "com.apple.cursor.13")] {
-                let untouched = store.theme.roles.first { $0.id == right }!
                 store.selectedRole = left; store.selectedMotion = .normal
                 store.setRoleScale(2.25); store.setRoleIdleDelay(55, for: left)
-                store.edit { $0.hotY = 9 }; store.setUsesNative(true)
-                try check(store.theme.roles.first { $0.id == right } == untouched, "Detailed native roles still share size or animation edits")
+                store.edit { $0.hotY = 9 }
+                let sibling = store.theme.roles.first { $0.id == right }!
+                try check(sibling.scale == 2.25 && sibling.idleDelayOverride == 55 && sibling.clip(.normal)?.hotY == 9,
+                          "Resize, hand or link settings diverged within one source")
+                try check(store.theme.roleFamily(left) != store.theme.roleFamily(right), "Native slot identities were merged")
             }
-            try check(store.visibleRoles.count == precise.bindings.count, "Detailed native roles were hidden by semantic grouping")
-            print("PASS independent directional resize, open/closed hands and drag-link/pointing-hand edits")
+            try check(store.visibleRoles.count == 1 && LibraryTheme(theme: store.theme).roles.count == 1,
+                      "The editor or gallery duplicated a material")
+            print("PASS shared role settings with distinct native cursor identities")
             let before = store.theme
             var rejected = false
             do { try store.applyMapping(precise, to: "stale", deleteUnused: true) }
@@ -119,6 +308,12 @@ struct MappingHarness {
             store.endMappingEditor(sessionID)
             store.applyCurrentTheme()
             try check(store.editingActiveTheme, "Runtime spy did not enable active-theme lock")
+            try check(store.requestVariantDeletion() == nil && store.editFrames(.duplicate, at: 0) == nil,
+                      "Active theme allowed deleting a variant or editing frames")
+            try check(!store.canEditThemeDefaults, "Active theme allowed changing interaction settings")
+            store.setThemeScale(1.4); store.setRoleScale(1.25)
+            store.setRoleScale(1, for: store.selectedRole)
+            try check(!store.canEditSize && store.theme == before, "Active theme accepted a size change or reset")
             try check(!store.canEditMapping && !store.beginMappingEditor(UUID()), "Active theme still opened a mapping editor")
             store.stopTheme()
             try check(store.runtime.enabled && store.switchingTheme, "Repeated stop bypassed the four-second activation gate")
@@ -135,6 +330,18 @@ struct MappingHarness {
             try check(!store.importing && store.selectedThemeID == otherRow.id, "Could not browse the other theme")
             try check(store.runtime.enabled && store.activeThemeID == row.id && store.canEditMapping,
                       "Running theme disabled another theme's independent mapping editor")
+            let browsing = store.theme
+            store.setAppearance(CursorAppearance(smoothEdges: false, shadow: true))
+            store.setIdleEnabled(false); store.setClickEnabled(false); store.setDefaultIdleDelay(37)
+            store.setAppExcluded("test.existing", excluded: false); store.setAppExcluded("test.new", excluded: true)
+            store.saveIfNeeded() // Also called when returning to the gallery without changing selection.
+            try check(!store.canEditThemeDefaults && store.theme == browsing && store.selectedThemeID == otherRow.id,
+                      "Browsing or leaving another theme unlocked the settings sheet")
+            store.setThemeScale(1.2); store.setRoleScale(1.5, for: text)
+            try check(store.canEditSize && store.theme.pointerScale == 1.2 && store.theme.roles[0].scale == 1.5,
+                      "Running a theme locked another theme's size controls")
+            store.setPixelArt(true)
+            try check(store.theme.appearance.pixelArt, "Inactive theme's own pixel-art control was locked")
             let otherSession = UUID()
             try check(store.beginMappingEditor(otherSession), "Another theme's mapping editor was still locked")
             var otherMapping = ThemeMapping.draft(for: store.theme)
@@ -146,7 +353,26 @@ struct MappingHarness {
                       "Editing another theme restarted or changed the active theme")
             print("PASS another theme's mapping remains editable and saves without changing the running theme")
             store.runtime.stop()
-            try check(!store.runtime.enabled, "Internal restoration was blocked by the user cooldown")
+            try check(!store.runtime.enabled && store.canEditThemeDefaults, "Stopping did not unlock the browsed theme")
+            var appearance = store.theme.appearance; appearance.smoothEdges = false; appearance.shadow = true
+            store.setAppearance(appearance); store.setDefaultIdleDelay(37)
+            store.setIdleEnabled(false); store.setClickEnabled(false)
+            store.setAppExcluded("test.existing", excluded: false); store.setAppExcluded("test.new", excluded: true)
+            store.saveNow(wait: true)
+            let saved = try ThemeFiles.load(folder.appendingPathComponent(otherRow.id + ".gallery"))
+            try check(saved.appearance == appearance && saved.idleDelay == 37 && !saved.idleEnabled && !saved.clickEnabled
+                      && saved.excludedBundleIDs == ["test.new"], "Settings did not persist after stopping without reselecting")
+            print("PASS running-session settings lock across browsing and return, unlock and save on stop")
+            store.selectTheme(row.id)
+            let reloadDeadline = Date().addingTimeInterval(5)
+            while store.importing && Date() < reloadDeadline { try await Task.sleep(nanoseconds: 10_000_000) }
+            try check(store.canEditSize && store.selectedThemeID == row.id, "Stopping left the original theme locked")
+            store.setThemeScale(1.35); store.setRoleScale(1.15)
+            store.saveNow(wait: true)
+            let resized = try ThemeFiles.load(folder.appendingPathComponent(row.id + ".gallery"))
+            try check(resized.pointerScale == 1.35 && resized.roles.first(where: { $0.id == store.selectedRole })?.scale == 1.15,
+                      "Sizes changed after stopping did not persist")
+            print("PASS active theme and role sizes locked, other theme editable, unlock and persist on stop")
             print("PASS stale-window and active-theme protection; no global cursor writes")
             let cache = MappingFrameCache(), clip = source.clip(.normal)!, png = clip.frames[0]
             let sharp = await cache.image(png, clip: clip, appearance: CursorAppearance(smoothEdges: false))
@@ -312,7 +538,7 @@ struct MappingHarness {
     static func checkScrollViewport() async throws {
         final class Document: NSView { override var isFlipped: Bool { true } }
         let early = MappingViewportProbe(frame: .zero)
-        early.follow(MappingScrollRequest(centerY: 3200, animated: false))
+        early.follow(MappingScrollRequest(centerY: 3200), at: 3200)
         try await Task.sleep(for: .milliseconds(20))
         let earlyScroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 780, height: 600))
         let earlyDoc = Document(frame: NSRect(x: 0, y: 0, width: 780, height: 10000))
@@ -337,20 +563,29 @@ struct MappingHarness {
         scroll.contentView.scroll(to: .zero); scroll.reflectScrolledClipView(scroll.contentView)
         try await Task.sleep(for: .milliseconds(30))
         try check(observed.minY == 0, "Viewport did not return to the top")
-        var samples: [Double] = []
-        probe.changed = { observed = $0; samples.append($0.minY) }
-        probe.follow(MappingScrollRequest(centerY: 8000, animated: true))
-        try await Task.sleep(for: .milliseconds(760))
-        try check(abs(observed.midY - 8000) < 1 && samples.count > 8 && samples == samples.sorted(), "Smooth follow skipped, overshot or reversed")
-        probe.follow(MappingScrollRequest(centerY: 600, animated: true))
-        try await Task.sleep(for: .milliseconds(80))
+        var finished: [UUID] = []
+        probe.finished = { finished.append($0) }
+        let forward = MappingScrollRequest(centerY: 8000)
+        let start = observed.midY
+        for fraction in [0.0, 0.12, 0.5, 0.91, 1] {
+            let cardCenter = start + (forward.centerY - start) * fraction
+            probe.follow(forward, at: cardCenter)
+            try check(abs(observed.midY - cardCenter) < 1, "Viewport fell behind the card's presentation position")
+        }
+        try check(finished == [forward.id], "Follow finished before the card or missed its destination")
+        let reverse = MappingScrollRequest(centerY: 600)
+        probe.follow(reverse, at: 4300)
+        try check(abs(observed.midY - 4300) < 1, "Reverse follow missed midpoint")
         NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scroll)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 3500)); scroll.reflectScrolledClipView(scroll.contentView)
         let stopped = observed.minY
-        try await Task.sleep(for: .milliseconds(120))
-        try check(observed.minY == stopped, "Automatic follow fought manual scrolling")
-        probe.follow(MappingScrollRequest(centerY: 500, animated: false))
-        try await Task.sleep(for: .milliseconds(30))
+        probe.follow(reverse, at: 1000); probe.follow(reverse, at: 600)
+        try check(observed.minY == stopped && finished == [forward.id, reverse.id], "Automatic follow fought manual scrolling")
+        probe.follow(MappingScrollRequest(centerY: 500), at: 500)
         try check(abs(observed.midY - 500) < 1, "Reduced-motion follow ignored destination")
-
+        probe.follow(MappingScrollRequest(centerY: 12000), at: 12000)
+        try check(abs(observed.maxY - document.bounds.height) < 1, "Follow went past the bottom")
+        probe.follow(MappingScrollRequest(centerY: 0), at: 0)
+        try check(observed.minY == 0, "Follow went past the top")
     }
 }

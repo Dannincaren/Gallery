@@ -10,18 +10,23 @@ public enum WindowsThemeImport {
         return first
     }
     public static func candidates(_ url: URL) throws -> [GalleryTheme] {
-        if (try url.resourceValues(forKeys: [.isDirectoryKey])).isDirectory == true { return try loadDirectory(url) }
+        guard url.isFileURL else { throw ThemeError.invalid(L("文件为空、过大、不是普通文件或为符号链接。")) }
+        let info = try url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard info.isSymbolicLink != true, info.isDirectory == true || info.isRegularFile == true else {
+            throw ThemeError.invalid(L("文件为空、过大、不是普通文件或为符号链接。"))
+        }
+        if info.isDirectory == true { return try loadDirectory(url) }
         if url.pathExtension.lowercased() == "inf" { return try loadDirectory(url.deletingLastPathComponent(), selectedINF: url.lastPathComponent) }
         if ["cur", "ani"].contains(url.pathExtension.lowercased()) {
-            guard try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0 <= 40_000_000 else { throw ThemeError.invalid(L("单个光标文件超过 40 MB。")) }
-            let data = try Data(contentsOf: url, options: .mappedIfSafe)
+            guard info.fileSize ?? 0 <= 40_000_000 else { throw ThemeError.invalid(L("单个光标文件超过 40 MB。")) }
+            let data = try BoundedFile.read(url, limit: 40_000_000)
             var imported = try theme(files: [url.lastPathComponent: data], name: url.deletingPathExtension().lastPathComponent)
             if imported.roles.allSatisfy({ $0.id.hasPrefix("com.apple.gallery.Imported.") }), let role = imported.roles.first {
                 imported.roles = [CursorRole(id: "com.apple.coregraphics.Arrow", name: CursorCatalog.title("com.apple.coregraphics.Arrow"), clips: role.clips)]
             }
             return [imported]
         }
-        let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        let size = info.fileSize ?? 0
         guard size <= WindowsResources.maximumInstallerBytes else { throw ThemeError.invalid(L("安装包超过 2 GB。")) }
         if url.pathExtension.lowercased() == "zip" { return try loadZIP(url) }
         if try InnoCursorImport.recognizes(url) { return try InnoCursorImport.load(url) }
@@ -72,11 +77,13 @@ public enum WindowsThemeImport {
                 if selectedINF != nil { throw ThemeError.invalid(L("安装配置超过 1 MB。")) }
                 continue
             }
-            total += size
-            guard size <= 40_000_000, total <= 80_000_000, files.count < 1000 else { throw ThemeError.invalid(L("文件夹的光标素材过多或超过 80 MB，请拆分主题。")) }
+            guard size <= 40_000_000, size <= 80_000_000 - total, files.count < 1000 else { throw ThemeError.invalid(L("文件夹的光标素材过多或超过 80 MB，请拆分主题。")) }
             let path = file.standardizedFileURL.path
             guard path.hasPrefix(base.path + "/") else { throw ThemeError.invalid(L("素材不在选中的文件夹内。")) }
-            files[String(path.dropFirst(base.path.count + 1))] = try BoundedFile.read(file, limit: min(40_000_000, 80_000_000 - (total - size)))
+            let limit = min(ext == "inf" ? 1_000_000 : 40_000_000, 80_000_000 - total)
+            let bytes = try BoundedFile.read(file, limit: limit)
+            total += bytes.count
+            files[String(path.dropFirst(base.path.count + 1))] = bytes
         }
         if let scanError { throw scanError }
         if !files.keys.contains(where: { ["cur", "ani"].contains(URL(fileURLWithPath: $0).pathExtension.lowercased()) }) {

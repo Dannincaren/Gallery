@@ -25,7 +25,7 @@ public struct CursorFrameCacheBudget: Equatable {
     public let bytes: Int, count: Int
     public let retainsActiveClip: Bool
     public init(uniqueFrames: Int, bytesPerFrame: Int) {
-        let frames = max(0, min(240, uniqueFrames)), spare = 4 * 1024 * 1024
+        let frames = max(0, min(CursorClip.maximumFrames, uniqueFrames)), spare = 4 * 1024 * 1024
         let cost = frames.multipliedReportingOverflow(by: max(0, bytesPerFrame))
         retainsActiveClip = !cost.overflow && cost.partialValue <= Self.maximumBytes - spare
         bytes = retainsActiveClip ? max(Self.baseBytes, cost.partialValue + spare) : Self.maximumBytes

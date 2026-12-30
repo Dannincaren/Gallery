@@ -5,7 +5,7 @@ Pixel style and overall theme size live here, together with rename, Gallery and
 Mousecape export, whole-theme deletion, and the separate mapping window.
 Role-specific animation and hotspot controls remain in each role page.
 
-The left column lists detailed macOS cursor slots, initially in system order. Text and
+The assignment list groups macOS cursor slots by purpose. Text and
 vertical text, open and closed hands, pointing and drag-link cursors, column and
 row resizing, and individual frame-resize directions stay separate. Only names
 for the same OS slot are aliases. The current catalog contains 46 destinations;
@@ -26,75 +26,88 @@ Dark appearance gives native images a light preview stage so black system glyphs
 remain readable without recoloring them. An unavailable image is identified instead of substituting
 an unrelated cursor.
 
-The right column retains imported sources, including Windows-only and
-unclassified assets. Square showcases use blue selection outlines; clicking a
-selected showcase again clears that selection. Choose either side and then the
-other to bind or replace a destination. The rounded-square ellipsis opens a
-material preview with live playback and a list of Normal alternatives.
-Click a connection to toggle its highlight; a double-click removes it. Its
-accessibility Unbind action is also available. Connecting or disconnecting clears
-card selection. Only one endpoint can stay selected across both columns.
-Ports remain hollow. Connections are dark gray in light appearance and warm
-white in dark appearance. A source moves toward its bound destinations, while
-a two-way spacing pass prevents overlaps. Unbinding retains its last preferred
-position. Source placement has priority. If connections still cross, only bound
-native cards reorder by source group; unbound cards retain their original slots
-and order within each group remains stable. The mapping board uses 160 pt square cards, a 390 pt column gap and 6.5 pt
-connections, with a 780 pt minimum window width. Native previews use a square
-viewport; row-resize variants share crossbar width and column-resize variants
-share bar height. Material cards ignore custom theme/role scale and independently fit
-the visible union of their animation to the preview stage. Factors within 2% of
-the smallest member share that smaller factor, measured in logical points rather
-than raster pixels. Groups never chain through successive near matches. Source
-frames, timing and live cursor geometry stay unchanged. Ports sit outside the pressed button label and keep
-an opaque background, so a pressed card cannot reveal the line beneath a port.
+Each card represents one retained material, including Windows-only and
+unclassified assets. Click the card, any small cursor icon, the overflow count
+or the plus button to edit its assignments. The selected cursors scroll with
+the list. Clicking a selected row removes the pairing. The blue label beside
+a paired candidate names its current material. Selecting it moves the slot.
+The main search includes paired cursor names. The detail search supports
+names, uses, Pinyin, initials and approximate spelling. Click a field or press
+Command-F to start typing. Escape clears the query or closes the picker.
 
-The first mapping visit opens a detailed guide; the info-circle button reopens
-it later. Save, Undo and Restore Import Mapping are at the upper right. Undo retains at
-most 64 mapping snapshots with shared image data. Restore infers the original
-assignments from retained source roles and can itself be undone; previously
-deleted materials cannot be recovered. Neither action changes global theme
-size or pixel style. Closing an edited draft asks before
-abandoning it; editing does not change the stored theme until Save.
+The sidebar shows one row per source. Choosing an unassigned row opens its
+picker without creating a binding. Repeated requests work with the mapping
+window already open. The material preview follows the Normal version chosen
+in the sidebar. Card sizes ignore custom theme and role scale. The preview
+fits the visible union of animation frames to a shared stage. Factors within
+2% of the smallest member use that smaller factor in logical points.
 
-One source can supply several destinations. Saving creates independent
-`CursorRole` value copies under the destination OS identifiers, including
-Normal, Idle, Press, Hold, Release, variants, size and idle timing. Selecting a
-Normal alternative changes only Normal. Subsequent text, hand or directional
-resize edits do not change other destinations that started with the same source.
-Only true aliases of one OS slot share settings. Reopening and saving an
-unchanged binding preserves each destination's existing edits. Previously saved
-mapping archives migrate from the old family grouping to the detailed catalog.
-Themes that have never used mapping retain their prior grouping and behavior.
+Use the info button to reopen the first-use guide. Undo and Redo retain up
+to 64 changes. Restore Defaults resets the imported assignments for retained
+materials and is undoable. It preserves role settings. Deleted materials cannot
+be recovered by resetting. Closing an edited draft asks before discarding it.
 
-Unbound destinations retain their original OS cursor. At least one binding is
-required to save. If destinations are unpaired, a first sheet lists them and
+One theme role owns the settings for all native cursors paired with it.
+Size, hotspot, idle delay, click phases, animation frames and variants travel
+with the material, including when it temporarily has no assignments.
+The archive retains native identifiers for compatibility. Runtime recognition
+and motion clocks still distinguish native slots. Earlier archives with
+divergent settings use the first destination shown by the sidebar for playback
+and when saving the mapping. Simply opening the picker leaves the archive intact.
+
+Add Another Variant copies a clip from a file or another theme into the
+selected animation state and selects it. The previous variant and its edits
+stay available. The role keeps its other states, size and pairings.
+Use Append Frames below the timeline to extend the selected state.
+
+Undo beside Hotspot and Size restores the last change to the coordinates
+and dimensions together. It leaves other settings and frames intact.
+Loop is stored with the selected clip in a Gallery archive. Older clips
+loop in Normal, Idle and Hold and play once in Press and Release.
+An explicitly looping Press continues until mouse-up, taking precedence
+over Hold. A looping Release ends on input or when Idle starts.
+For a non-looping animated Wait cursor, Gallery uses the busy-state
+overlay because the system repeats native Wait strips automatically.
+
+Add Role in Theme Actions imports material into a new, unassigned role.
+Import one or more states in any order. The first populated row supplies
+the role name from its file. Without Normal, its first frame also serves as
+a static resting cursor. Choose Continue to Pairing to open the new role's
+picker. When all five states are present, the picker opens automatically.
+Cancelling before completion leaves the theme untouched.
+
+Unbound destinations retain their original OS cursor. The editor shows
+destinations marked as native in older archives as unpaired. Pairing them
+again enables the assigned material when saved.
+
+Save requires a change to the pairings and at least one remaining binding.
+If destinations are unpaired, a first sheet lists them and
 asks whether to continue with native cursors. A separate second sheet appears
 only when unused sources remain, offering Keep and Save, Delete and Save, or
-return to editing. A complete mapping with no unused sources saves directly. Both confirmation
-sheets are fixed at 600 × 540 pt and contain internally scrolling thumbnail/name
-rows; they do not grow the parent window.
+return to editing. Delete and Save requires explicit confirmation after a
+warning about permanent removal. Cancel returns to the list of unused materials.
+A complete mapping with no unused sources saves directly. The two review
+sheets use 600 × 540 pt with scrolling rows to keep the parent window stable.
 Deleting removes unused sources from the current theme's local archive and
 omits unreferenced PNG data on encoding. Shared images and a referenced custom
-cover remain. Original imported installers, archives and folders, and other
+cover remain. The automatic cover uses the first normal frame from Arrow,
+falling back to the first available role if Arrow is absent.
+Original imported installers, archives and folders, and other
 themes, are never changed. The portable archive deduplicates image bytes across
-source metadata and independent destination copies.
+source roles and their native slots.
 
-Only visible previews animate, at the source's elapsed time with a 30 fps display
-cap. Inactive/occluded windows, guides and save sheets pause board playback;
-still images remain visible in inactive windows and after scrolling. A native
-clip-view observer follows the actual viewport. First-frame loading is independent
-of visibility, while animation remains limited to visible cards. Decoding and shadow rendering
-use a window-local actor with a hard 128-image / 24 MiB cache, released on close.
+Cards animate on hover. The open picker plays its material and the hovered
+native cursor. Animation pauses for inactive or hidden windows, guides and
+save sheets. Reduced Motion disables the zoom and slide effects. Decoding
+and shadow rendering use a window-local actor with a 128-image / 24 MiB cache,
+released on close.
 
 Run `bash Scripts/check.sh` and `bash Scripts/mapping-check.sh` for archive
-migration and compaction, copy independence, variant limits, selection and save
-sequence, editor operations, stale/active-theme protection, raster-cache and
-read-only native-artwork, stable crop and hidden scroll-viewport checks. Core
-layout tests also exercise interleaved groups and repeated bind/unbind changes. The latter uses a runtime spy and a temporary
-theme library, with no global cursor writes. Review native UI in both languages,
-including first-use guidance, replacement and unbinding, card movement, variant
-preview, scrolling, save prompts and cancellation before release.
+migration, compaction, role settings, variant limits, search, assignment
+history, save prompts, stale and active theme guards, preview cache and
+native artwork checks. The mapping harness uses a temporary library and a
+runtime spy. Check both languages, appearance changes, scrolling, first use
+and both confirmation sheets before release.
 
 Version 1.1.0 uses a separately backed-up, at-most-24-frame Wait resource; its restore
 is an explicit approximation of the original 30-frame cycle. Read-only mapping
@@ -102,31 +115,9 @@ previews continue showing all 30 original frames. See WAIT-OVERLAY.md for the
 accepted isolated test and recovery limits. These
 UI references are never used as restoration resources.
 
+Cursor tooltips include the public AppKit name or the raw native identifier.
+The inverted I-beam uses the captured red square from the system reference.
+See Apple's [NSCursor reference](https://developer.apple.com/documentation/appkit/nscursor/).
 
-The role sidebar groups by the theme's retained source names, with one row per
-source even when several native destinations use it. Unassigned sources remain
-in the sidebar with their original thumbnail; selecting one opens mapping,
-scrolls to its source card and selects it without binding. Repeated navigation
-also works in an already-open mapping window. The role-page destination picker
-has been removed. Sidebar grouping never merges stored role settings.
-
-Native cards show the public AppKit name plus a functional description; where
-there is no confirmed public name, the raw identifier is retained. Parameterized
-resize names use a compact argument notation. In particular, slot 39 is not a
-publicly named “system 39 resize” feature, and the IBeamXOR image on this machine
-is only a red-square readout, not a verified everyday text-cursor preview. See
-Apple's [NSCursor reference](https://developer.apple.com/documentation/appkit/nscursor/).
-
-After a connection change moves its native card substantially, the board scrolls
-toward that card over 0.6 seconds using a quintic easing curve. Manual live scrolling
-cancels the follow immediately, reduced-motion follows without animation, and no
-scroll timer remains active at rest. Whole-theme and role size previews use actual
-cursor geometry with a 136 pt base canvas, expanding as needed up to 256 pt.
-
-
-Connection selection runs on the first local mouse-down in this window. Only a
-consecutive system double-click on the same line disconnects; card events pass
-through normally. A successful pair highlights its connection immediately, and
-empty-space clicks clear all selections. Selected connections render above other
-connections, below the opaque ports. The local monitor is removed with the view
-and does no work on movement or at rest.
+Whole-theme and role size previews use actual cursor geometry with a 136 pt
+base canvas, expanding as needed up to 256 pt.

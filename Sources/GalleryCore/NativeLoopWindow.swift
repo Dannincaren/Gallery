@@ -11,14 +11,14 @@ public struct NativeLoopWindow: Equatable, Sendable {
     public var nextStep: Int? { sourceCount > Self.limit ? startStep + Self.limit - 2 : nil }
     public var indices: [Int] { (0..<count).map { (offset + $0) % sourceCount } }
     public init?(sourceCount: Int, startStep: Int) {
-        guard (2...240).contains(sourceCount), startStep >= 0 else { return nil }
+        guard (2...CursorClip.maximumFrames).contains(sourceCount), startStep >= 0 else { return nil }
         self.sourceCount = sourceCount; self.startStep = startStep
     }
     public static func eligible(count: Int, motion: Motion, resize: Bool, expanded: Bool, visibleChanges: Int? = nil) -> Bool {
         // Long idle clips must keep one source clock. Foreground reselection
         // can restart a bounded native strip without changing its image bank.
         // Until phase can be observed, use cached paired frames for this case.
-        (2...240).contains(count) && !resize && motion.loops
+        (2...CursorClip.maximumFrames).contains(count) && !resize && motion.loops
             && (motion != .idle || count <= limit)
             // Sparse normal animations are cheaper and phase-safe as held
             // frames. Reselecting a 24-frame strip can replay a partial pose

@@ -20,7 +20,7 @@ struct EditorHarness {
         try ThemeLibrary.saveIndex(rows, at: root.appendingPathComponent("themes.json"))
         let store = GalleryStore(rootURL: root); store.saveNow(wait: true)
         let original = store.theme.roles
-        store.setAppearance(CursorAppearance(smoothEdges: true, pixelArt: true)); store.saveNow(wait: true)
+        store.setPixelArt(true); store.saveNow(wait: true)
         let saved = try ThemeFiles.load(folder.appendingPathComponent(rows[0].id + ".gallery"))
         let index = try ThemeLibrary.loadIndex(at: root.appendingPathComponent("themes.json"))
         try verify(saved.appearance.pixelArt && saved.appearance.smoothEdges && !saved.appearance.effectiveSmoothEdges && saved.roles == original,
@@ -31,15 +31,15 @@ struct EditorHarness {
         try verify(!store.theme.appearance.pixelArt && store.theme.appearance.effectiveSmoothEdges, "像素规则串到另一个主题")
         store.selectTheme(rows[0].id); try waitFor(store)
         try verify(store.theme.appearance == saved.appearance, "切换主题丢失像素设置")
-        store.setAppearance(CursorAppearance(smoothEdges: true)); store.saveNow(wait: true)
+        store.setPixelArt(false); store.saveNow(wait: true)
         try verify(store.library[0].coverKey == rows[0].coverKey, "关闭像素风格后未恢复原来的平滑预览")
         // Exercise the actual deferred UI save, rather than just saveNow(wait:).
-        store.setAppearance(CursorAppearance(smoothEdges: true, pixelArt: true))
+        store.setPixelArt(true)
         let until = Date().addingTimeInterval(5)
         while store.saveStatus != L("已保存在本机") && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
         try verify(store.saveStatus == L("已保存在本机") && store.library[0].coverKey == index[0].coverKey && store.library[0].roles[0].thumbnailKey == index[0].roles[0].thumbnailKey,
             "自动保存后橱窗或角色预览没有及时刷新")
-        store.setAppearance(CursorAppearance(smoothEdges: true)); store.saveIfNeeded()
+        store.setPixelArt(false); store.saveIfNeeded()
         store.selectTheme(rows[1].id); try waitFor(store)
         let latest = try ThemeLibrary.loadIndex(at: root.appendingPathComponent("themes.json"))
         try verify(store.library[0].coverKey == rows[0].coverKey && latest[0].coverKey == rows[0].coverKey && latest[0].appearance?.pixelArt == false,
@@ -149,6 +149,177 @@ struct EditorHarness {
         try FileManager.default.removeItem(at: index); try backup.write(to: index)
         print("PASS theme reorder, restart, archive isolation, queued saves, import append and write-failure rollback")
     }
+    static func checkFrameSequence(at root: URL) throws {
+        let store = GalleryStore(rootURL: root)
+        let id = store.selectedThemeID, roleID = store.selectedRole
+        let frames = [NSColor.red, .green, .blue].map { color -> Data in
+            let image = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { _ in
+                color.setFill()
+                NSRect(x: 0, y: 0, width: 16, height: 16).fill()
+                return true
+            }
+            return NSBitmapImageRep(data: image.tiffRepresentation!)!.representation(using: .png, properties: [:])!
+        }
+        let clip = CursorClip(frames: frames)
+        store.theme = GalleryTheme(name: "Frames", roles: [CursorRole(id: roleID, name: "Arrow", clips: ["normal": clip, "press": clip])])
+        store.saveNow(wait: true)
+        let path = root.appendingPathComponent("Themes/" + id + ".gallery")
+        try verify(store.requestStateRemoval(frame: 0)?.removesRole == false && !store.canRestoreFrames, "常态无法单独移除或初始值不正确")
+        try verify(store.editFrames(.move(-1), at: 0) == nil && store.frameDraft == nil, "边界移动改变了草稿")
+        try verify(store.editFrames(.move(1), at: 0) == 1 && store.framePreviewClip?.frames == [frames[1], frames[0], frames[2]],
+                   "帧移动或选中位置不正确")
+        try verify(store.framePreviewClip?.frameNumbers?.map(\.base) == [2, 1, 3], "编号没有跟随素材移动")
+        try verify(store.editFrames(.remove, at: 1) == 1 && store.editFrames(.undo, at: 1) == 1 &&
+                   store.editFrames(.undo, at: 1) == 0 && !store.hasFrameChanges && store.frameDraft?.canRedo == true,
+                   "撤回未还原顺序、选中帧与保存状态")
+        try verify(store.editFrames(.redo, at: 0) == 1 && store.editFrames(.redo, at: 1) == 1 &&
+                   store.framePreviewClip?.frames == Array(frames.dropFirst()), "重做失败")
+        _ = store.editFrames(.undo, at: 1)
+        try verify(store.editFrames(.append([frames[0]]), at: 1) == 3 && store.frameDraft?.canRedo == false, "追加帧未清除重做")
+        try verify(store.framePreviewClip?.frameNumbers?.map(\.base) == [2, 1, 3, 4], "追加或重做重新编号")
+        store.edit { $0.hotX = 3; $0.frameDuration = 0.1 }
+        store.saveNow(wait: true)
+        let unchanged = try ThemeFiles.load(path).roles[0].clip(.normal)!
+        try verify(unchanged.frames == frames && unchanged.hotX == 3 && unchanged.frameDuration == 0.1,
+                   "热点自动保存泄漏了帧草稿")
+        store.discardFrameChanges()
+        try verify(store.framePreviewClip == unchanged && !store.hasFrameChanges, "丢弃修改破坏了原素材")
+        print("PASS frame preview, selection, undo/redo, append, branching and autosave isolation")
+        let tailRoot = root.appendingPathComponent("Tail")
+        let tail = GalleryStore(rootURL: tailRoot)
+        tail.theme = store.theme
+        tail.selectedRole = roleID
+        tail.saveNow(wait: true)
+        _ = tail.editFrames(.remove, at: 2)
+        _ = tail.editFrames(.remove, at: 1)
+        _ = tail.editFrames(.append([frames[0], frames[1]]), at: 0)
+        try verify(tail.framePreviewClip?.frameNumbers?.map(\.base) == [1, 4, 5], "删除末尾后重新使用了旧编号")
+        _ = tail.editFrames(.undo, at: 1)
+        _ = tail.editFrames(.redo, at: 0)
+        var resumed = 0
+        tail.confirmFrameChanges { resumed += 1 }
+        try verify(tail.showingFrameDecision && resumed == 0, "确认前已经离开")
+        tail.chooseFrameAction(.cancel)
+        tail.finishFrameDecision()
+        try verify(resumed == 0 && tail.hasFrameChanges, "取消时丢失草稿")
+        tail.confirmFrameChanges(leaving: false)
+        tail.chooseFrameAction(.confirm)
+        tail.finishFrameDecision()
+        try verify(tail.frameDraft == nil && tail.clip?.frameNumbers?.map(\.base) == [1, 4, 5], "确认未保存")
+        _ = tail.editFrames(.remove, at: 2)
+        _ = tail.editFrames(.remove, at: 1)
+        tail.confirmFrameChanges { resumed += 1 }
+        tail.chooseFrameAction(.confirm)
+        tail.finishFrameDecision()
+        tail.finishFrameDecision()
+        try verify(resumed == 1 && tail.clip?.highestFrameNumber == 5, "重复离开或丢失已保存的最大编号")
+        let reloaded = GalleryStore(rootURL: tailRoot)
+        let file = tailRoot.appendingPathComponent("extra.png")
+        try frames[0].write(to: file)
+        let imported = try AnimationImport.sequence([file], appendingTo: reloaded.clip!)
+        try verify(imported.frameNumbers?.map(\.base) == [1, 6], "实际导入重用了删除的编号")
+        _ = reloaded.editFrames(.append([frames[2]]), at: 0)
+        try verify(reloaded.framePreviewClip?.frameNumbers?.map(\.base) == [1, 6], "重新打开后追加编号错误")
+        _ = reloaded.editFrames(.restore, at: 0)
+        _ = reloaded.editFrames(.append([frames[1]]), at: 0)
+        try verify(reloaded.framePreviewClip?.frameNumber(at: 3).base == 4, "恢复默认后没有从原始序列继续")
+        reloaded.confirmFrameChanges { resumed += 1 }
+        reloaded.chooseFrameAction(.discard)
+        reloaded.finishFrameDecision()
+        try verify(resumed == 2 && !reloaded.hasFrameChanges && reloaded.clip?.highestFrameNumber == 5, "不保存污染编号")
+        print("PASS sequential tail deletion, append after restart, cancel, save, resume once, discard and reset numbering")
+        _ = store.editFrames(.remove, at: 0)
+        let index = root.appendingPathComponent("themes.json")
+        let backup = try Data(contentsOf: index)
+        try FileManager.default.removeItem(at: index)
+        try FileManager.default.createDirectory(at: index, withIntermediateDirectories: false)
+        try verify(!store.saveFrameChanges() && store.hasFrameChanges && store.frameDraft?.canUndo == true &&
+                   store.clip == unchanged, "保存失败丢失了草稿或原件")
+        let stillSaved = try ThemeFiles.load(path)
+        try verify(stillSaved.roles[0].clip(.normal) == unchanged, "失败的保存写入了主题")
+        try FileManager.default.removeItem(at: index)
+        try backup.write(to: index)
+        store.message = nil
+        try verify(store.saveFrameChanges() && store.frameDraft == nil, "保存重试未清空记录")
+        _ = store.editFrames(.duplicate, at: 0)
+        try verify(store.saveFrameChanges() && store.clip?.originalFrames == frames, "重复保存覆盖原件")
+        let reopened = GalleryStore(rootURL: root)
+        reopened.saveNow(wait: true)
+        try verify(reopened.clip?.frameNumbers == [FrameNumber(2), FrameNumber(2, copy: 1), FrameNumber(3)], "保存或重新打开后编号有误")
+        _ = reopened.editFrames(.duplicate, at: 1)
+        _ = reopened.editFrames(.append([frames[2], frames[1]]), at: 2)
+        try verify(reopened.framePreviewClip?.frameNumbers == [FrameNumber(2), FrameNumber(2, copy: 1),
+            FrameNumber(2, copy: 2), FrameNumber(3), FrameNumber(4), FrameNumber(5)], "副本占用了新的主编号")
+        reopened.discardFrameChanges()
+        try verify(reopened.canRestoreFrames && reopened.clip?.originalFrames == frames, "重新打开后默认帧丢失")
+        try verify(reopened.editFrames(.restore, at: 0) == 0 && reopened.framePreviewClip?.frames == frames &&
+                   reopened.editFrames(.undo, at: 0) == 0 && !reopened.hasFrameChanges &&
+                   reopened.editFrames(.redo, at: 0) == 0 && reopened.saveFrameChanges(), "恢复默认未加入历史或无法提交")
+        try verify(try ThemeFiles.load(path).roles[0].clip(.normal) == unchanged, "恢复默认改变其他设置")
+        try verify(reopened.clip?.frameNumbers == nil && reopened.clip?.frameNumber(at: 0) == FrameNumber(1), "恢复默认编号失败")
+        print("PASS stable frame numbers through moves, copies, appends, deletions, saves and reload")
+        print("PASS failed-save recovery, persistent originals, repeated saves, restart and undoable restore")
+        try reopened.addVariant(CursorClip(frames: [frames[2]]), name: "Alternate", for: .normal)
+        let originalID = reopened.theme.roles[0].variants["normal"]!.last!.id
+        let newID = reopened.theme.roles[0].selectedVariants["normal"]!
+        _ = reopened.editFrames(.duplicate, at: 0)
+        try verify(reopened.saveFrameChanges(), "新版本无法保存")
+        reopened.selectVariant(originalID, for: .normal)
+        try verify(reopened.clip == unchanged && !reopened.canRestoreFrames, "版本之间串用了默认帧")
+        reopened.selectVariant(newID, for: .normal)
+        try verify(reopened.clip?.originalFrames == [frames[2]] && reopened.clip?.frames.count == 2, "切换版本丢失原件")
+        reopened.selectedMotion = .press
+        _ = reopened.editFrames(.remove, at: 0)
+        let removal = reopened.requestStateRemoval(frame: 1)!
+        try verify(removal.wholeState && removal.preview == frames[2] && reopened.hasFrameChanges && reopened.clip == clip,
+                   "请求确认时删除了动画，或预览错误")
+        reopened.selectedMotion = .normal
+        try verify(!reopened.confirmDeletion(removal), "过期的删除确认移除了常态")
+        reopened.selectedMotion = .press
+        try verify(reopened.confirmDeletion(removal) && !reopened.hasFrameChanges && reopened.clip == nil &&
+                   !reopened.confirmDeletion(removal), "移除动画状态失败")
+        reopened.saveNow(wait: true)
+        print("PASS independent version defaults, removal preview and stale confirmation")
+        var source = GalleryTheme(name: "Fallback", roles: [CursorRole(id: roleID, name: "Arrow", clips: ["normal": clip, "press": clip])])
+        var map = ThemeMapping.draft(for: source)
+        map.bindings["com.apple.coregraphics.IBeam"] = map.bindings[roleID]
+        source = try map.applying(to: source, deleteUnused: false)
+        reopened.theme = source
+        reopened.selectedMotion = .normal
+        reopened.selectedRole = roleID
+        reopened.saveNow(wait: true)
+        let normal = reopened.requestStateRemoval(frame: 0)!
+        try verify(!normal.removesRole && reopened.confirmDeletion(normal) && !reopened.confirmDeletion(normal),
+                   "移除常态失败或重复生效")
+        let fallback = try ThemeFiles.load(path)
+        try verify(fallback.roles.count >= 2 && fallback.roles.allSatisfy { $0.clip(.normal) == nil && $0.clip(.press) == clip && $0.previewClip == clip }
+                   && fallback.mapping?.sources.first?.clip(.normal) == nil, "移除常态后丢失点按动画或配对")
+        reopened.selectedMotion = .press
+        let last = reopened.requestStateRemoval(frame: 0)!
+        try verify(last.removesRole && reopened.confirmDeletion(last) && reopened.roleIndex == nil, "最后一个状态未移除角色")
+        let empty = try ThemeFiles.load(path)
+        try verify(empty.roles.isEmpty && empty.mapping?.sources.isEmpty == true && empty.mapping?.bindings.isEmpty == true &&
+                   empty.mapping?.importBindings?.isEmpty != false, "删除最后一个角色后存档错误")
+        var again = empty
+        let fresh = try again.addUnassignedRole(name: "New", clips: [.idle: clip])
+        var freshMap = ThemeMapping.draft(for: again)
+        freshMap.bindings[roleID] = RoleMappingChoice(sourceID: fresh)
+        again = try freshMap.applying(to: again, deleteUnused: false)
+        try verify(again.roles.first?.clip(.idle) == clip && again.roles.first?.clip(.normal) == nil, "空主题无法重新添加与配对")
+        print("PASS native resting fallback, saved press, shared aliases, last-state deletion, empty theme and remapping")
+        let lengthy = CursorClip(frames: Array(repeating: frames[0], count: 240))
+        var draft = FrameSequenceDraft(target: .init(theme: id, role: roleID, motion: .idle, variant: nil), clip: lengthy)
+        for _ in 240..<CursorClip.maximumFrames { try verify(draft.perform(.duplicate, at: 0) == 1, "长序列无法复制") }
+        var extended = lengthy
+        draft.apply(to: &extended)
+        let revision = draft.animatedRevision
+        try verify(extended.frames.count == 480 && Set(extended.frameNumbers ?? []).count == 480 &&
+                   draft.perform(.duplicate, at: 0) == nil && draft.perform(.append([frames[1]]), at: 1) == nil &&
+                   draft.perform(.restore, at: 0) == 0 && draft.animatedRevision == revision, "帧上限或恢复默认行为错误")
+        draft.apply(to: &extended)
+        try verify(extended == lengthy && draft.perform(.undo, at: 0) == 0 && draft.animatedRevision != revision, "恢复原始序列不可撤回")
+        print("PASS 240 to 480 copies, stable labels, limit, instant reset and undo")
+    }
     static func main() {
         _ = NSApplication.shared; NSApp.setActivationPolicy(.prohibited)
         let root = URL(fileURLWithPath: CommandLine.arguments[1])
@@ -161,6 +332,7 @@ struct EditorHarness {
             let clip = CursorClip(frames: [png, png])
             let first = CursorRole(id: "com.apple.coregraphics.Arrow", name: "Arrow", clips: ["normal": clip])
             let legacy = GalleryTheme(name: "Legacy", roles: [first])
+            try checkFrameSequence(at: root.appendingPathComponent("FrameDraft"))
             try checkPixelAppearance(at: root.appendingPathComponent("PixelAppearance"), role: first)
             try checkThemeSizes(at: root.appendingPathComponent("SizeIsolation"), role: first)
             try checkThemeOrder(at: root.appendingPathComponent("ThemeOrdering"), role: first)
@@ -170,8 +342,12 @@ struct EditorHarness {
             let cached = try ThemeLibrary.loadIndex(at: root.appendingPathComponent("themes.json"))
             try verify(cached[0].roles[0].thumbnail != nil, "角色缩略图未保存")
             let firstID = store.selectedThemeID
-            try verify(store.duplicateFrame(at: 0) == 1 && store.clip?.frames.count == 3, "编辑器复制帧失败")
+            try verify(store.editFrames(.move(1), at: 0) == 1 && store.hasFrameChanges &&
+                       store.framePreviewClip?.frameNumbers?.map(\.base) == [2, 1], "相同图片失去独立帧编号")
+            store.discardFrameChanges()
+            try verify(store.editFrames(.duplicate, at: 0) == 1 && store.framePreviewClip?.frames.count == 3, "编辑器复制帧失败")
             store.saveNow(wait: true)
+            try verify(store.clip == clip && store.saveFrameChanges() && store.frameDraft == nil, "帧草稿被自动保存或未能提交")
             print("PASS legacy migration and duplicate-frame persistence")
             var other = legacy; other.name = "Other theme"
             let source = root.appendingPathComponent("source.gallery"); try ThemeFiles.save(other, to: source)
@@ -181,21 +357,33 @@ struct EditorHarness {
             store.selectTheme(firstID, role: first.id); try waitFor(store)
             try verify(store.clip?.frames.count == 3 && store.library.count == 2, "切换目录丢失编辑")
             print("PASS import and switch preserve both theme folders")
-            store.setRoleScale(1.4); store.setUsesNative(true); store.saveNow(wait: true)
+            store.setRoleScale(1.4)
+            store.theme.roles[0].usesNative = true // Simulate an archive saved with the former per-role switch.
+            store.saveNow(wait: true)
             let reopened = GalleryStore(rootURL: root); reopened.saveNow(wait: true)
             try verify(reopened.library[0].roles[0].thumbnail != nil, "重新打开后缩略图丢失")
             try verify(reopened.theme.roles[0].scale == 1.4 && reopened.theme.roles[0].usesNative, "单角色设置未保存")
+            try verify(reopened.theme.editorRoleGroups[0].destinations.isEmpty && ThemeMapping.draft(for: reopened.theme).bindings.isEmpty,
+                       "旧版原生光标应以未配对显示")
             var sourceTheme: GalleryTheme?
             reopened.loadLibraryTheme(secondID) { result in sourceTheme = try? result.get() }
             let end = Date().addingTimeInterval(5)
             while sourceTheme == nil && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
             guard let sourceTheme else { throw ThemeError.invalid("无法读取来源目录") }
-            reopened.useTemplate(sourceTheme.roles[0], sourceName: sourceTheme.name); reopened.saveNow(wait: true)
-            try verify(!reopened.theme.roles[0].usesNative && reopened.theme.roles[0].scale == 1.4, "替换来源未保留目标大小")
+            var pairing = ThemeMapping.draft(for: reopened.theme)
+            pairing.bindings[first.id] = RoleMappingChoice(sourceID: first.id)
+            try reopened.applyMapping(pairing, to: firstID, deleteUnused: false)
+            let before = reopened.clip
+            try reopened.addVariant(sourceTheme.roles[0].clip(.normal)!, name: sourceTheme.name, for: .normal)
+            reopened.saveNow(wait: true)
+            try verify(!reopened.theme.roles[0].usesNative && reopened.theme.roles[0].scale == 1.4, "添加版本未保留目标大小")
             let selectedURL = root.appendingPathComponent("Themes/" + firstID + ".gallery")
             let saved = try ThemeFiles.load(selectedURL)
-            try verify(saved.roles[0].sourceThemeName == sourceTheme.name && saved.roles[0].clips == sourceTheme.roles[0].clips, "来源素材没有独立保存")
-            print("PASS role size, native mode and self-contained mixed role")
+            let variants = saved.roles[0].variants["normal"] ?? []
+            try verify(variants.count == 2 && variants.contains { $0.clip == before } &&
+                       variants.contains { $0.name == sourceTheme.name && $0.clip == sourceTheme.roles[0].clip(.normal) },
+                       "跨主题素材与原有版本未独立保存")
+            print("PASS role size, legacy native mode and non-destructive cross-theme variant")
             let roleIDs = ["com.apple.coregraphics.Arrow", "com.apple.cursor.13", "com.apple.cursor.19", "com.apple.cursor.23", "com.apple.cursor.17"]
             reopened.theme = GalleryTheme(name: "Same names", roles: roleIDs.map { CursorRole(id: $0, name: "Cursor", clips: ["normal": clip]) })
             reopened.selectedRole = roleIDs[0]

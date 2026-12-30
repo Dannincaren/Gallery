@@ -8,10 +8,29 @@ After verification, the user can open the package or reveal it in Finder.
 Installation still consists of replacing Gallery.app normally; no updater
 helper, privileged service, automatic app replacement or new permission is added.
 
+## Choosing the download
+
+Starting with 1.2.0, a stable release has these two ZIP files and a single
+`SHA256SUMS.txt` with an entry for each filename.
+
+| Mac | Release asset |
+| --- | --- |
+| Apple silicon, including a process running under Rosetta | `Gallery-macOS-arm64.zip` |
+| Intel | `Gallery-macOS-x86_64.zip` |
+
+An x86_64 process checks [Apple's Rosetta translation indicator](https://developer.apple.com/documentation/apple-silicon/about-the-rosetta-translation-environment).
+If the architecture is unknown or its asset is missing, ambiguous or unverifiable,
+the release page remains available. The other architecture is never substituted.
+The download panel includes the version and architecture in its suggested filename.
+
+Keep the old `Gallery-macOS.zip` name off split releases. Gallery 1.1.0 looks
+only for that name and therefore shows the release page link without a download
+button. Versions 1.0.2 and 1.0.3 already use the page for downloads.
+
 ## Package validation and resource use
 
 - Release metadata comes from the permanent repository ID. The archive must be
-  the unique uploaded `Gallery-macOS.zip` asset at that release's canonical URL.
+  the unique uploaded asset of the selected name at that release's canonical URL.
 - Use GitHub's SHA-256 asset digest, or the official `SHA256SUMS.txt` asset for
   releases without a digest. Require an unambiguous checksum for the archive.
 - Stream release metadata with a 2 MiB limit, including responses without a

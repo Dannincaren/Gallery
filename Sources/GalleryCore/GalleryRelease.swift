@@ -1,4 +1,32 @@
+import Darwin
 import Foundation
+
+public enum GalleryUpdateArchitecture: String, Sendable, CaseIterable {
+    case arm64, x86_64
+
+    public var archiveName: String { "Gallery-macOS-\(rawValue).zip" }
+
+    public static var current: Self? {
+        #if arch(arm64)
+        return .arm64
+        #elseif arch(x86_64)
+        // An Intel build can be running under Rosetta on Apple silicon.
+        var translated: Int32 = 0
+        var size = MemoryLayout.size(ofValue: translated)
+        guard sysctlbyname("sysctl.proc_translated", &translated, &size, nil, 0) == 0 else {
+            return errno == ENOENT ? .x86_64 : nil
+        }
+        guard size == MemoryLayout.size(ofValue: translated) else { return nil }
+        switch translated {
+        case 0: return .x86_64
+        case 1: return .arm64
+        default: return nil
+        }
+        #else
+        return nil
+        #endif
+    }
+}
 
 /// Normalize local four-part versions and published three-part versions onto
 /// the same numeric grid: 1.0.1.2 < 1.0.2, and 1.0.2 == 1.0.2.0.
@@ -27,7 +55,7 @@ public struct GalleryRelease: Sendable {
     public let url: URL
     public let package: GalleryUpdatePackage?
 
-    public init(data: Data) throws {
+    public init(data: Data, architecture: GalleryUpdateArchitecture? = GalleryUpdateArchitecture.current) throws {
         struct Response: Decodable {
             let tag_name: String
             let html_url: URL
@@ -67,11 +95,14 @@ public struct GalleryRelease: Sendable {
             let digest = found.digest.flatMap { $0.hasPrefix("sha256:") ? GalleryUpdatePackage.validSHA256(String($0.dropFirst(7))) : nil }
             return GalleryReleaseAsset(url: address, size: size, sha256: digest)
         }
-        let archive = asset(GalleryUpdatePackage.archiveName, limit: GalleryUpdatePackage.maximumBytes)
-        let checksums = asset("SHA256SUMS.txt", limit: 64 * 1024)
-        package = archive.flatMap {
-            $0.sha256 != nil || checksums != nil ? GalleryUpdatePackage(archive: $0, checksums: checksums) : nil
+        // Keep the release page available even when no safe package matches.
+        guard let architecture, let archive = asset(architecture.archiveName, limit: GalleryUpdatePackage.maximumBytes) else {
+            package = nil
+            return
         }
+        let checksums = asset("SHA256SUMS.txt", limit: 64 * 1024)
+        package = archive.sha256 != nil || checksums != nil
+            ? GalleryUpdatePackage(architecture: architecture, archive: archive, checksums: checksums) : nil
     }
 }
 
@@ -82,15 +113,16 @@ public struct GalleryReleaseAsset: Sendable {
 }
 
 public struct GalleryUpdatePackage: Sendable {
-    public static let archiveName = "Gallery-macOS.zip"
     public static let maximumBytes: Int64 = 128 * 1024 * 1024
+    public let architecture: GalleryUpdateArchitecture
     public let archive: GalleryReleaseAsset
     public let checksums: GalleryReleaseAsset?
     public static func validSHA256(_ value: String) -> String? {
         guard value.utf8.count == 64, value.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }) else { return nil }
         return value.lowercased()
     }
-    public static func checksum(in data: Data) throws -> String {
+    public func checksum(in data: Data) throws -> String {
+        let archiveName = architecture.archiveName
         guard data.count <= 64 * 1024, let text = String(data: data, encoding: .utf8) else {
             throw ThemeError.invalid(L("无法读取安装包校验信息。"))
         }
@@ -99,7 +131,7 @@ public struct GalleryUpdatePackage: Sendable {
             guard fields.count == 2, fields[1] == Substring(archiveName) || fields[1] == Substring("*" + archiveName) else { return nil }
             return String(fields[0])
         }
-        guard matches.count == 1, let hash = validSHA256(matches[0]) else { throw ThemeError.invalid(L("无法读取安装包校验信息。")) }
+        guard matches.count == 1, let hash = Self.validSHA256(matches[0]) else { throw ThemeError.invalid(L("无法读取安装包校验信息。")) }
         return hash
     }
 }

@@ -15,9 +15,49 @@ public enum Motion: String, Codable, CaseIterable, Identifiable, Sendable {
     public var loops: Bool { self == .normal || self == .idle || self == .hold }
 }
 
-public struct CursorClip: Codable, Equatable, Sendable {
+public struct FrameNumber: Codable, Hashable, Sendable {
+    public let base: Int
+    public let copy: Int
+    public init(_ base: Int, copy: Int = 0) { self.base = base; self.copy = copy }
+    public var label: String {
+        let number = base < 10 ? "0\(base)" : String(base)
+        return copy == 0 ? number : L("\(number)（\(copy)）")
+    }
+    public func nextCopy(in numbers: [FrameNumber]) -> FrameNumber {
+        let last = numbers.lazy.filter { $0.base == base }.map(\.copy).max() ?? 0
+        return FrameNumber(base, copy: last + 1)
+    }
+}
+
+public struct CursorClip: Codable, Hashable, Sendable {
+    /// The editor and archive share one limit. Native cursor strips and
+    /// their frame rate have separate limits imposed by the renderer.
+    public static let maximumFrames = 480
     public var frames: [Data]
+    /// Each version keeps its first saved sequence, independently of the
+    /// editable sequence. Old archives acquire a baseline on their first edit.
+    public var originalFrames: [Data]?
+    /// Nil is the initial 1...N numbering. Numbers identify occurrences,
+    /// including distinct frames with exactly the same image data.
+    public var frameNumbers: [FrameNumber]?
+    /// Only needed when a formerly appended number no longer appears in
+    /// the sequence. Old files still carry the original count and labels.
+    public var lastAssignedFrameNumber: Int?
+    public var highestFrameNumber: Int {
+        max(lastAssignedFrameNumber ?? 0, originalFrames?.count ?? 0,
+            frameNumbers?.lazy.map(\.base).max() ?? frames.count)
+    }
+    public func frameNumber(at index: Int) -> FrameNumber { frameNumbers?[index] ?? FrameNumber(index + 1) }
+    public mutating func useStill(_ image: Data) {
+        frames = [image]
+        originalFrames = nil
+        frameNumbers = nil
+        lastAssignedFrameNumber = nil
+    }
     public var frameDuration: Double
+    /// Missing in older files. Keep the original state-specific defaults.
+    public var loopOverride: Bool?
+    public func loops(in motion: Motion) -> Bool { loopOverride ?? motion.loops }
     public var width: Double
     public var height: Double
     /// Logical points from the top-left; independent of the bitmap scale.
@@ -25,12 +65,24 @@ public struct CursorClip: Codable, Equatable, Sendable {
     public var hotY: Double
     public var duration: Double { Double(frames.count) * frameDuration }
     public init(frames: [Data], frameDuration: Double = 0.05, width: Double = 32,
-                height: Double = 32, hotX: Double = 0, hotY: Double = 0) {
+                height: Double = 32, hotX: Double = 0, hotY: Double = 0, loopOverride: Bool? = nil) {
+        self.loopOverride = loopOverride
         self.frames = frames; self.frameDuration = frameDuration
         self.width = width; self.height = height; self.hotX = hotX; self.hotY = hotY
     }
     public func validate() throws {
-        guard !frames.isEmpty, frames.count <= 240, frames.allSatisfy({ !$0.isEmpty && $0.count <= 8_000_000 }),
+        func valid(_ sequence: [Data]) -> Bool {
+            (1...Self.maximumFrames).contains(sequence.count) && sequence.allSatisfy { !$0.isEmpty && $0.count <= 8_000_000 }
+        }
+        if let lastAssignedFrameNumber, !(1...Int(Int32.max)).contains(lastAssignedFrameNumber) {
+            throw ThemeError.invalid(L("动画帧编号无效。"))
+        }
+        if let frameNumbers {
+            guard frameNumbers.count == frames.count, frameNumbers.count <= Self.maximumFrames,
+                  frameNumbers.allSatisfy({ (1...Int(Int32.max)).contains($0.base) && (0...Int(Int32.max)).contains($0.copy) }),
+                  Set(frameNumbers).count == frameNumbers.count else { throw ThemeError.invalid(L("动画帧编号无效。")) }
+        }
+        guard valid(frames), originalFrames.map(valid) ?? true,
               frameDuration.isFinite, (1.0 / 240...10).contains(frameDuration),
               width.isFinite, height.isFinite, (1...128).contains(width), (1...128).contains(height),
               hotX.isFinite, hotY.isFinite, hotX >= 0, hotY >= 0, hotX < width, hotY < height else {
@@ -43,6 +95,7 @@ public struct CursorClip: Codable, Equatable, Sendable {
         guard limit > 0, frames.count > limit else { return self }
         var result = self
         result.frames = (0..<limit).map { frames[$0 * frames.count / limit] }
+        result.originalFrames = nil; result.frameNumbers = nil; result.lastAssignedFrameNumber = nil
         result.frameDuration = duration / Double(limit)
         return result
     }
@@ -69,7 +122,11 @@ public struct CursorClip: Codable, Equatable, Sendable {
     }
     @discardableResult
     public mutating func duplicateFrame(at index: Int) throws -> Int {
-        guard frames.indices.contains(index), frames.count < 240 else { throw ThemeError.invalid(L("无法复制这一帧：最多支持 240 帧。")) }
+        guard frames.indices.contains(index), frames.count < Self.maximumFrames else { throw ThemeError.invalid(L("最多支持 \(Self.maximumFrames) 帧。")) }
+        var numbers = frameNumbers ?? frames.indices.map { FrameNumber($0 + 1) }
+        let duplicate = numbers[index].nextCopy(in: numbers)
+        numbers.insert(duplicate, at: index + 1)
+        frameNumbers = numbers
         frames.insert(frames[index], at: index + 1)
         return index + 1
     }
@@ -129,7 +186,40 @@ public struct CursorRole: Codable, Equatable, Identifiable, Sendable {
         if !selectedVariants.isEmpty { try c.encode(selectedVariants, forKey: .selectedVariants) }
     }
     public func clip(_ motion: Motion) -> CursorClip? { clips[motion.rawValue] }
+    /// A thumbnail must not turn an interaction frame into a normal cursor.
+    public var previewMotion: Motion? { Motion.allCases.first { clip($0) != nil } }
+    public var previewClip: CursorClip? { previewMotion.flatMap { clip($0) } }
     public func idleDelay(default global: Double) -> Double { idleDelayOverride ?? global }
+    /// Older imports can have a current clip without a selected version ID.
+    /// Only count it separately if it is not already among the alternatives.
+    public func currentVariantID(for motion: Motion) -> String? {
+        let key = motion.rawValue
+        if let selected = selectedVariants[key] { return selected }
+        guard let current = clips[key] else { return nil }
+        return variants[key]?.first(where: { $0.clip == current })?.id
+    }
+    public func hasMultipleVariants(for motion: Motion) -> Bool {
+        guard let options = variants[motion.rawValue], !options.isEmpty else { return false }
+        return options.count > 1 || (clip(motion) != nil && currentVariantID(for: motion) == nil)
+    }
+
+    @discardableResult public mutating func removeCurrentVariant(for motion: Motion) -> Bool {
+        let key = motion.rawValue
+        guard clips[key] != nil, hasMultipleVariants(for: motion), var options = variants[key] else { return false }
+        var index = 0
+        if let current = currentVariantID(for: motion) {
+            guard let position = options.firstIndex(where: { $0.id == current }), options.count > 1 else { return false }
+            options.remove(at: position)
+            index = min(position, options.count - 1)
+        }
+        // selectVariant saves outgoing edits. A deletion must not reinsert
+        // the version just removed, even if its current geometry was edited.
+        let next = options[index]
+        variants[key] = options
+        clips[key] = next.clip
+        selectedVariants[key] = next.id
+        return true
+    }
     public mutating func selectVariant(_ id: String, for motion: Motion) {
         let key = motion.rawValue
         guard selectedVariants[key] != id else { return }
@@ -138,7 +228,7 @@ public struct CursorRole: Codable, Equatable, Identifiable, Sendable {
         if let current = clips[key] {
             if let oldID = selectedVariants[key], let index = variants[key]?.firstIndex(where: { $0.id == oldID }) {
                 variants[key]?[index].clip = current
-            } else if current != variant.clip {
+            } else if variants[key]?.contains(where: { $0.id != id && $0.clip == current }) != true {
                 let saved = CursorVariant(id: UUID().uuidString, name: "原有素材", clip: current)
                 variants[key, default: []].append(saved)
             }
@@ -161,9 +251,9 @@ public struct GalleryTheme: Codable, Equatable, Sendable {
     public var idleEnabled = true
     public var clickEnabled = true
     public var excludedBundleIDs: [String] = []
-    /// Original materials and edit-time bindings. Runtime roles below are
-    /// independent value copies, never references into this material shelf.
+    /// Source roles own the settings. Runtime slots retain their macOS IDs.
     public var mapping: ThemeMapping?
+    /// Identity for native recognition, registration and motion clocks.
     public func roleFamily(_ id: String) -> String {
         mapping?.detailedNativeRoles == true ? NativeCursorCatalog.identity(id) : CursorCatalog.family(id)
     }
@@ -190,7 +280,8 @@ public struct GalleryTheme: Codable, Equatable, Sendable {
     }
     public func validate() throws {
         guard formatVersion == 1, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              !roles.isEmpty, roles.count <= 80, Set(roles.map(\.id)).count == roles.count,
+              (!roles.isEmpty || (mapping?.detailedNativeRoles == true && mapping?.bindings.isEmpty == true)),
+              roles.count <= 80, Set(roles.map(\.id)).count == roles.count,
               idleDelay.isFinite, (1...600).contains(idleDelay), pointerScale.isFinite, (0.25...3).contains(pointerScale) else {
             throw ThemeError.invalid(L("主题格式、角色或待机时间无效。"))
         }
@@ -206,9 +297,9 @@ public struct GalleryTheme: Codable, Equatable, Sendable {
         }
         guard role.id.hasPrefix("com.apple."), role.id.utf8.count <= 256,
               role.id.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45,46,95].contains($0) }),
-              role.clip(.normal) != nil, role.scale.isFinite, (0.25...3).contains(role.scale),
+              !role.clips.isEmpty, role.scale.isFinite, (0.25...3).contains(role.scale),
               role.clips.keys.allSatisfy({ Motion(rawValue: $0) != nil }) else {
-            throw ThemeError.invalid(L("每个光标必须有常态动画及有效的系统标识。"))
+            throw ThemeError.invalid(L("每个光标需至少保留一个动画状态及有效的系统标识。"))
         }
         for clip in role.clips.values { try clip.validate() }
         guard role.variants.count <= Motion.allCases.count, role.variants.allSatisfy({ Motion(rawValue: $0.key) != nil && $0.value.count <= 32 }),

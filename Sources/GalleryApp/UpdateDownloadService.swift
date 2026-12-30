@@ -75,7 +75,7 @@ enum UpdateDownloadService {
             let (file, response) = try await fetch(checksums, session: session, observer: observer)
             defer { try? FileManager.default.removeItem(at: file) }
             try validate(response, file: file, expectedBytes: checksums.size)
-            digest = try GalleryUpdatePackage.checksum(in: Data(contentsOf: file))
+            digest = try package.checksum(in: Data(contentsOf: file))
         } else { throw ThemeError.invalid(L("此版本未提供可验证的安装包，请前往发行页面。")) }
         try Task.checkCancellation()
         let observer = UpdateDownloadObserver(expectedBytes: package.archive.size, progress: progress)

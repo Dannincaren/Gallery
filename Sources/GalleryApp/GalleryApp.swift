@@ -75,8 +75,8 @@ struct GalleryApp: App {
         }.defaultSize(width: 1120, height: 780)
             .commands {
                 CommandGroup(replacing: .newItem) {
-                    Button(L("导入主题…")) { store.openTheme() }.keyboardShortcut("o")
-                    Button(L("导出主题…")) { store.exportTheme() }.keyboardShortcut("s", modifiers: [.command, .shift])
+                    Button(L("导入主题")) { store.openTheme() }.keyboardShortcut("o")
+                    Button(L("导出主题")) { store.exportTheme() }.keyboardShortcut("s", modifiers: [.command, .shift])
                 }
             }
         MenuBarExtra("Gallery", systemImage: "cursorarrow.rays") {
@@ -90,11 +90,15 @@ private struct MenuContents: View {
     @ObservedObject var runtime: CursorRuntime
     @Environment(\.openWindow) private var openWindow
     var body: some View {
-        RuntimeStatusText(status: runtime.statusDisplay)
+        if let name = store.activeThemeName {
+            Text(L("已启用 · \(name)"))
+        } else {
+            Text(runtime.enabled ? L("已启用") : L("未启用"))
+        }
         Button(L("打开 Gallery")) { openWindow(id: "editor"); NSApp.activate(ignoringOtherApps: true); store.refreshDockVisibility() }
-        Button(runtime.enabled ? L("停用并恢复光标") : L("应用当前主题")) {
-            if runtime.enabled { store.stopTheme() } else { store.applyCurrentTheme() }
-        }.disabled(!store.canSwitchTheme)
+        Button(runtime.enabled ? L("停用并恢复光标") : L("应用上次使用的主题")) {
+            if runtime.enabled { store.stopTheme() } else { store.applyLastUsedTheme() }
+        }.disabled(!store.canSwitchTheme || (!runtime.enabled && (store.lastAppliedThemeID == nil || runtime.hasRecovery)))
         if runtime.hasRecovery && !runtime.enabled { Button(L("恢复上次光标")) { runtime.recover() } }
         Divider()
         Button(L("退出 Gallery")) { NSApp.terminate(nil) }.keyboardShortcut("q")

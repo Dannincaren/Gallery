@@ -154,11 +154,6 @@ final class WaitCursorOverlay {
         suspended = value
         if value { deactivate() } else { refresh() }
     }
-    func setScale(_ value: Double) {
-        guard value.isFinite else { return }
-        initial?.scale = value
-    }
-
     func refresh() {
         guard running, !suspended, let query else { deactivate(); return }
         // Refresh inexpensive owner metadata only on window changes or while
@@ -271,16 +266,16 @@ final class WaitCursorOverlay {
         if playback != key {
             playback = key
             imageLayer?.removeAnimation(forKey: "cursor")
-            imageLayer?.contents = motion.loops ? first.image : prepared.frames.last?.image
+            imageLayer?.contents = prepared.clip.loops(in: motion) ? first.image : prepared.frames.last?.image
             if prepared.uniqueImages.count > 1 {
                 let animation = CAKeyframeAnimation(keyPath: "contents")
                 animation.calculationMode = .discrete
                 animation.values = prepared.frames.map(\.image)
                 animation.keyTimes = prepared.frames.indices.map { NSNumber(value: Double($0) / Double(prepared.frames.count)) }
                 animation.duration = prepared.clip.duration
-                animation.repeatCount = motion.loops ? .infinity : 0
+                animation.repeatCount = prepared.clip.loops(in: motion) ? .infinity : 0
                 animation.timeOffset = max(0, now - started)
-                animation.isRemovedOnCompletion = !motion.loops
+                animation.isRemovedOnCompletion = !prepared.clip.loops(in: motion)
                 imageLayer?.add(animation, forKey: "cursor")
             }
             #if GALLERY_RUNTIME_CHECKS

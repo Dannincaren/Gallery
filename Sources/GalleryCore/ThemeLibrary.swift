@@ -20,11 +20,33 @@ public struct LibraryTheme: Codable, Equatable, Identifiable, Sendable {
     public var cover: Data?
     public var coverKey: String?
     public var appearance: CursorAppearance?
+    public var displayCover: Data? {
+        cover ?? roles.first(where: { CursorCatalog.isArrow($0.id) })?.thumbnail
+            ?? roles.lazy.compactMap(\.thumbnail).first
+    }
     public init(id: String = UUID().uuidString, theme: GalleryTheme) {
         self.id = id; name = theme.name; appearance = theme.appearance
-        var names = Set<String>()
-        roles = theme.roles.filter { names.insert(theme.roleFamily($0.id)).inserted }.map(LibraryRole.init)
+        var sourceNames = [String: String]()
+        if let mapping = theme.mapping, mapping.detailedNativeRoles {
+            for source in mapping.sources { sourceNames[source.id] = source.name }
+        }
+        var seen = Set<String>()
+        roles = theme.roles.compactMap { role in
+            let family = theme.settingsFamily(role.id)
+            guard seen.insert(family).inserted else { return nil }
+            var row = LibraryRole(role)
+            if let name = sourceNames[family] { row.name = name }
+            return row
+        }
     }
+}
+
+extension GalleryTheme {
+    public var defaultCoverRole: CursorRole? {
+        func usable(_ role: CursorRole) -> Bool { role.previewClip?.frames.first?.isEmpty == false }
+        return roles.first { CursorCatalog.isArrow($0.id) && usable($0) } ?? roles.first(where: usable)
+    }
+    public var displayCover: Data? { coverFrame ?? defaultCoverRole?.previewClip?.frames.first }
 }
 
 /// The index contains labels and small cached thumbnails; animation frames
@@ -32,8 +54,7 @@ public struct LibraryTheme: Codable, Equatable, Identifiable, Sendable {
 public enum ThemeLibrary {
     private static let previewVersion = "3:"
     public static func needsThumbnails(_ row: LibraryTheme) -> Bool {
-        let hasCover = row.cover != nil || row.roles.contains(where: { CursorCatalog.isArrow($0.id) })
-        return hasCover && (row.cover == nil || row.coverKey?.hasPrefix(previewVersion) != true)
+        return !row.roles.isEmpty && (row.cover == nil || row.coverKey?.hasPrefix(previewVersion) != true)
             || row.roles.contains { $0.thumbnail == nil || $0.thumbnailKey?.hasPrefix(previewVersion) != true }
     }
     /// Called on the file queue, never in a SwiftUI body or cursor callback.
@@ -51,7 +72,7 @@ public enum ThemeLibrary {
         func key(_ frame: Data, _ clip: CursorClip) -> String {
             var hash = SHA256(); hash.update(data: frame)
             hash.update(data: Data("\(theme.appearance.effectiveSmoothEdges):\(theme.appearance.shadow):\(clip.width):\(clip.height)".utf8))
-            return previewVersion + hash.finalize().map { String(format: "%02x", $0) }.joined()
+            return previewVersion + hash.finalize().galleryHex
         }
         func thumbnail(_ frame: Data, _ clip: CursorClip, maximum: Int) -> Data? {
             if decoded[frame] == nil { decoded[frame] = try? CursorImages.bitmap(frame) }
@@ -70,14 +91,14 @@ public enum ThemeLibrary {
             context.draw(image, in: CGRect(x: padding * scale, y: padding * scale, width: clip.width * scale, height: clip.height * scale))
             return context.makeImage().flatMap { try? CursorImages.png($0) }
         }
-        if let frame = theme.coverFrame ?? theme.roles.first(where: { CursorCatalog.isArrow($0.id) })?.clip(.normal)?.frames.first {
+        if let frame = theme.displayCover {
             let clip = geometry(for: frame), key = key(frame, clip)
             row.coverKey = key
             if previous?.coverKey == key, let cover = previous?.cover { row.cover = cover }
             else { row.cover = thumbnail(frame, clip, maximum: 192) }
         }
         for i in row.roles.indices {
-            guard let role = theme.roles.first(where: { $0.id == row.roles[i].id }), let clip = role.clip(.normal), let frame = clip.frames.first else { continue }
+            guard let role = theme.roles.first(where: { $0.id == row.roles[i].id }), let clip = role.previewClip, let frame = clip.frames.first else { continue }
             let key = key(frame, clip)
             if let old = previous?.roles.first(where: { $0.id == role.id }), old.thumbnailKey == key, old.thumbnail != nil {
                 row.roles[i].thumbnail = old.thumbnail; row.roles[i].thumbnailKey = key; continue
@@ -97,16 +118,25 @@ public enum ThemeLibrary {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(rows).write(to: url, options: .atomic)
     }
-    public static func applyTemplate(_ template: CursorRole, sourceName: String, to identifier: String, in theme: inout GalleryTheme) throws {
-        guard let target = theme.roles.first(where: { $0.id == identifier }) else { throw ThemeError.invalid(L("找不到目标光标。")) }
-        var updated = theme
-        for index in updated.roles.indices where updated.roleFamily(updated.roles[index].id) == updated.roleFamily(target.id) {
-            updated.roles[index].clips = template.clips
-            updated.roles[index].variants = template.variants
-            updated.roles[index].selectedVariants = template.selectedVariants
-            updated.roles[index].usesNative = false
-            updated.roles[index].sourceThemeName = sourceName
+    /// File imports and material picked from another theme use the same shelf.
+    /// Build it on a copy so a full shelf cannot lose an edited outgoing clip.
+    public static func addVariant(_ clip: CursorClip, name: String, for motion: Motion,
+                                  to identifier: String, in theme: inout GalleryTheme) throws {
+        guard var role = theme.roles.first(where: { $0.id == identifier }) else {
+            throw ThemeError.invalid(L("找不到目标光标。"))
         }
-        try updated.validate(); theme = updated
+        try clip.validate()
+        let key = motion.rawValue
+        let item = CursorVariant(id: UUID().uuidString, name: name, clip: clip)
+        role.variants[key, default: []].append(item)
+        role.selectVariant(item.id, for: motion)
+        guard role.variants[key, default: []].count <= 32 else {
+            throw ThemeError.invalid(L("每个状态最多保留 32 套素材。"))
+        }
+        theme.updateRoleSettings(for: identifier) {
+            $0.clips[key] = clip
+            $0.variants[key] = role.variants[key]
+            $0.selectedVariants[key] = item.id
+        }
     }
 }

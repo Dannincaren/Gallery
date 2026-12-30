@@ -66,7 +66,7 @@ struct ImportReviewSheet: View {
                 Spacer()
                 Button(L("全选套装")) { chosen = Set(review.themes.indices) }
                 Button(L("清空选择")) { chosen.removeAll() }
-            }
+            }.buttonStyle(PromptButtonStyle())
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     ForEach(review.themes.indices, id: \.self) { index in
@@ -76,7 +76,7 @@ struct ImportReviewSheet: View {
                                 Toggle(isOn: Binding(get: { chosen.contains(index) }, set: {
                                     if $0 { chosen.insert(index) } else { chosen.remove(index) }
                                 })) { EmptyView() }.labelsHidden().accessibilityLabel(L("导入 ") + theme.localizedName)
-                                if let frame = theme.coverFrame ?? theme.roles.first(where: { CursorCatalog.isArrow($0.id) })?.clip(.normal)?.frames.first,
+                                if let frame = theme.displayCover,
                                    let image = EditorImageCache.image(frame) {
                                     Image(nsImage: image).resizable().interpolation(theme.appearance.effectiveSmoothEdges ? .high : .none).scaledToFit().frame(width: 42, height: 42)
                                 }
@@ -113,14 +113,14 @@ struct ImportReviewSheet: View {
             Text(L("常态至少保留一套。多套素材可在导入后切换；若取消默认版本，将使用其余所选版本中的第一套。")).font(.caption).foregroundStyle(.secondary)
             if let error { Text(error).font(.callout).foregroundStyle(.red) }
             HStack {
-                Button(L("取消")) { store.cancelImportReview() }.keyboardShortcut(.cancelAction)
+                Button(L("取消")) { store.cancelImportReview() }.buttonStyle(PromptButtonStyle()).keyboardShortcut(.cancelAction)
                 Spacer()
                 Button(L("导入所选 \(chosen.count) 套")) {
                     do {
                         let themes = try chosen.sorted().map { try ImportSelection.keeping(selections($0), in: review.themes[$0]) }
                         store.confirmImportReview(themes)
                     } catch { self.error = error.localizedDescription }
-                }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(chosen.isEmpty)
+                }.buttonStyle(PromptButtonStyle(tint: .blue)).keyboardShortcut(.defaultAction).disabled(chosen.isEmpty)
             }
         }.padding(24).frame(width: 680, height: 720)
         .onChange(of: expanded) { _, value in

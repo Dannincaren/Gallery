@@ -36,26 +36,42 @@ public struct CursorAppearanceRenderer {
     public mutating func render(_ original: CursorClip) throws -> CursorClip {
         guard appearance.shadow else { return original }
         try original.validate()
-        let padding = 4.0
-        let factor = min(1, (128 - padding * 2) / max(original.width, original.height))
         var clip = appearance.geometry(of: original)
         clip.frames = try original.frames.map { data in
             let key = Key(data: data, width: original.width, height: original.height)
             if let cached = frames[key] { return cached }
-            let image = try CursorImages.bitmap(data), scale = 3.0
-            let width = Int((clip.width * scale).rounded()), height = Int((clip.height * scale).rounded())
-            guard let context = CGContext(data: nil, width: width, height: height,
-                bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw ThemeError.invalid(L("无法创建光标阴影。")) }
-            context.interpolationQuality = appearance.effectiveSmoothEdges ? .high : .none
-            context.setShouldAntialias(appearance.effectiveSmoothEdges)
-            context.setShadow(offset: CGSize(width: 0, height: -scale), blur: 1.5 * scale,
-                              color: CGColor(gray: 0, alpha: 0.32))
-            context.draw(image, in: CGRect(x: padding * scale, y: padding * scale,
-                width: original.width * factor * scale, height: original.height * factor * scale))
-            guard let rendered = context.makeImage() else { throw ThemeError.invalid(L("无法创建光标阴影。")) }
-            let png = try CursorImages.png(rendered); frames[key] = png; return png
+            let png = try autoreleasepool { try CursorImages.png(shadowed(data, original: original, geometry: clip)) }
+            frames[key] = png
+            return png
         }
         try clip.validate(); return clip
+    }
+
+    /// A transient editor preview needs a bitmap only. Use the same shadow
+    /// geometry as registration without a round trip through PNG.
+    public func preview(_ data: Data, clip: CursorClip) throws -> CGImage {
+        guard appearance.shadow else { return try CursorImages.bitmap(data) }
+        var still = clip
+        still.useStill(data)
+        try still.validate()
+        return try shadowed(data, original: still, geometry: appearance.geometry(of: still))
+    }
+
+    private func shadowed(_ data: Data, original: CursorClip, geometry clip: CursorClip) throws -> CGImage {
+        let padding = 4.0
+        let factor = min(1, (128 - padding * 2) / max(original.width, original.height))
+        let image = try CursorImages.bitmap(data), scale = 3.0
+        let width = Int((clip.width * scale).rounded()), height = Int((clip.height * scale).rounded())
+        guard let context = CGContext(data: nil, width: width, height: height,
+            bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw ThemeError.invalid(L("无法创建光标阴影。")) }
+        context.interpolationQuality = appearance.effectiveSmoothEdges ? .high : .none
+        context.setShouldAntialias(appearance.effectiveSmoothEdges)
+        context.setShadow(offset: CGSize(width: 0, height: -scale), blur: 1.5 * scale,
+                          color: CGColor(gray: 0, alpha: 0.32))
+        context.draw(image, in: CGRect(x: padding * scale, y: padding * scale,
+            width: original.width * factor * scale, height: original.height * factor * scale))
+        guard let rendered = context.makeImage() else { throw ThemeError.invalid(L("无法创建光标阴影。")) }
+        return rendered
     }
 }

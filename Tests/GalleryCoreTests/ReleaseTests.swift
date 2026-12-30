@@ -2,11 +2,42 @@ import Foundation
 import GalleryCore
 
 final class ReleaseTests {
+    func testArchitectureSelection() throws {
+        let arm = "Gallery-macOS-arm64.zip", intel = "Gallery-macOS-x86_64.zip"
+        let page = "https://github.com/owner/Gallery/releases/tag/v1.2.0"
+        let base = "https://github.com/owner/Gallery/releases/download/v1.2.0/"
+        let a = String(repeating: "a", count: 64), b = String(repeating: "b", count: 64)
+        let sums = Data("\(b) *\(intel)\n\(a)  \(arm)\n".utf8)
+        func release(_ names: [String], _ arch: GalleryUpdateArchitecture?) throws -> GalleryRelease {
+            let assets = (names + ["SHA256SUMS.txt"]).map { name -> [String: Any] in
+                ["name": name, "size": 1024, "state": "uploaded", "browser_download_url": base + name]
+            }
+            let json = try JSONSerialization.data(withJSONObject: ["tag_name": "v1.2.0", "html_url": page,
+                "draft": false, "prerelease": false, "assets": assets])
+            return try GalleryRelease(data: json, architecture: arch)
+        }
+        for arch in GalleryUpdateArchitecture.allCases {
+            let (expected, other, digest) = arch == .arm64 ? (arm, intel, a) : (intel, arm, b)
+            let package = try require(release([other, expected], arch).package)
+            expectEqual(package.archive.url.absoluteString, base + expected)
+            expectEqual(try package.checksum(in: sums), digest)
+            expectThrows(try package.checksum(in: Data("\(digest)  \(other)\n".utf8)))
+            for unavailable in [[other], ["Gallery-macOS.zip"], [other, expected, expected]] {
+                let result = try release(unavailable, arch)
+                expectEqual(result.package == nil, true)
+                expectEqual(result.url.absoluteString, page)
+            }
+        }
+        expectEqual(try release([arm, intel], nil).package == nil, true)
+        expectGreater(ReleaseVersion("1.2.0")!, ReleaseVersion("1.1.0.9")!)
+    }
+
     func testDownloadAssetsAndChecksums() throws {
+        let name = try require(GalleryUpdateArchitecture.current).archiveName
         let digest = String(repeating: "a", count: 64)
-        func payload(url: String = "https://github.com/owner/Renamed/releases/download/v1.0.4/Gallery-macOS.zip",
+        func payload(url: String? = nil,
                      size: Int64 = 1024, digest value: String? = "sha256:" + String(repeating: "A", count: 64), checksums: Bool = false, duplicate: Bool = false) throws -> Data {
-            var asset: [String: Any] = ["name": "Gallery-macOS.zip", "size": size, "state": "uploaded", "browser_download_url": url]
+            var asset: [String: Any] = ["name": name, "size": size, "state": "uploaded", "browser_download_url": url ?? "https://github.com/owner/Renamed/releases/download/v1.0.4/" + name]
             if let value { asset["digest"] = value }
             var assets = [asset]
             if duplicate { assets.append(asset) }
@@ -22,16 +53,16 @@ final class ReleaseTests {
         for size: Int64 in [0, -1, GalleryUpdatePackage.maximumBytes + 1] {
             expectEqual(try GalleryRelease(data: payload(size: size)).package == nil, true)
         }
-        for address in ["http://github.com/owner/Renamed/releases/download/v1.0.4/Gallery-macOS.zip",
-                        "https://example.com/Gallery-macOS.zip", "https://github.com/other/Renamed/releases/download/v1.0.4/Gallery-macOS.zip",
-                        "https://github.com/owner/Renamed/releases/download/v1.0.3/Gallery-macOS.zip",
-                        "https://github.com/owner/Renamed/releases/download/v1.0.4/Gallery-macOS.zip?other=1"] {
+        for address in ["http://github.com/owner/Renamed/releases/download/v1.0.4/\(name)",
+                        "https://example.com/\(name)", "https://github.com/other/Renamed/releases/download/v1.0.4/\(name)",
+                        "https://github.com/owner/Renamed/releases/download/v1.0.3/\(name)",
+                        "https://github.com/owner/Renamed/releases/download/v1.0.4/\(name)?other=1"] {
             expectEqual(try GalleryRelease(data: payload(url: address)).package == nil, true)
         }
-        expectEqual(try GalleryUpdatePackage.checksum(in: Data((digest + "  Gallery-macOS.zip\n").utf8)), digest)
-        expectEqual(try GalleryUpdatePackage.checksum(in: Data((digest.uppercased() + " *Gallery-macOS.zip\r\n").utf8)), digest)
-        for invalid in [digest + " other.zip", "bad Gallery-macOS.zip", digest + " Gallery-macOS.zip\n" + digest + " Gallery-macOS.zip", digest + " Gallery-macOS.zip\nbad Gallery-macOS.zip"] {
-            expectThrows(try GalleryUpdatePackage.checksum(in: Data(invalid.utf8)))
+        expectEqual(try valid.checksum(in: Data((digest + "  \(name)\n").utf8)), digest)
+        expectEqual(try valid.checksum(in: Data((digest.uppercased() + " *\(name)\r\n").utf8)), digest)
+        for invalid in [digest + " other.zip", "bad \(name)", digest + " \(name)\n" + digest + " \(name)", digest + " \(name)\nbad \(name)"] {
+            expectThrows(try valid.checksum(in: Data(invalid.utf8)))
         }
     }
     func testStableReleaseAndLocalVersionComparison() throws {

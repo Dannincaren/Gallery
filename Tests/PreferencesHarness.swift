@@ -20,6 +20,12 @@ struct PreferencesHarness {
         let systemLanguages = defaults.object(forKey: "AppleLanguages") as? [String]
         let launchTitle = L("导入主题")
         let preferences = AppPreferences()
+        try check(!preferences.fastClickFeedback, "Fast click feedback should be off by default")
+        preferences.fastClickFeedback = true
+        try check(AppPreferences().fastClickFeedback, "Opting in to fast click feedback did not persist")
+        preferences.fastClickFeedback = false
+        try check(!AppPreferences().fastClickFeedback, "Opting out of fast click feedback did not persist")
+        print("PASS click feedback defaults to off and honors explicit preferences")
         try check(preferences.interfaceLanguage == .system, "System languages were mistaken for a manual override")
         preferences.applyAtLaunch = true
         preferences.shakeToLocate = true

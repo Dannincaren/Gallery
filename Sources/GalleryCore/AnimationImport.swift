@@ -72,13 +72,39 @@ public enum AnimationImport {
         let name = url.lastPathComponent.lowercased()
         return try read(data, extension: url.pathExtension, trimTerminalHold: name.contains("_press") || name.contains("_release") || name == "beam_click.ani")
     }
+    /// Import a single animation or a file-name-ordered sequence. The first
+    /// file supplies size, timing and hotspot unless appending to a clip.
+    public static func sequence(_ urls: [URL], appendingTo existing: CursorClip? = nil) throws -> CursorClip {
+        guard !urls.isEmpty, urls.count <= CursorClip.maximumFrames else { throw ThemeError.invalid(L("动画需要 1–\(CursorClip.maximumFrames) 帧。")) }
+        var result = existing
+        for url in urls.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
+            let next = try read(url)
+            guard (result?.frames.count ?? 0) + next.frames.count <= CursorClip.maximumFrames else {
+                throw ThemeError.invalid(L("动画需要 1–\(CursorClip.maximumFrames) 帧。"))
+            }
+            if let current = result {
+                let last = current.highestFrameNumber
+                guard last <= Int(Int32.max) - next.frames.count else { throw ThemeError.invalid(L("动画帧编号无效。")) }
+                if current.frameNumbers != nil || last != current.frames.count {
+                    var numbers = current.frameNumbers ?? current.frames.indices.map { FrameNumber($0 + 1) }
+                    numbers.append(contentsOf: next.frames.indices.map { FrameNumber(last + 1 + $0) })
+                    result?.frameNumbers = numbers
+                    result?.lastAssignedFrameNumber = nil
+                }
+                result?.frames.append(contentsOf: next.frames)
+            } else { result = next }
+        }
+        guard let result else { throw ThemeError.invalid(L("动画需要 1–\(CursorClip.maximumFrames) 帧。")) }
+        try result.validate()
+        return result
+    }
     public static func read(_ data: Data, extension ext: String, trimTerminalHold: Bool = false) throws -> CursorClip {
         guard !data.isEmpty, data.count <= 40_000_000 else { throw ThemeError.invalid(L("动画文件为空或过大。")) }
         if ext.lowercased() == "cur" { let clip = try cursor(data); try clip.validate(); return clip }
         if ext.lowercased() == "ani" { return try ani(data, trimTerminalHold: trimTerminalHold) }
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { throw ThemeError.invalid(L("不支持此图像。")) }
         let count = CGImageSourceGetCount(source)
-        guard (1...240).contains(count) else { throw ThemeError.invalid(L("动画需要 1–240 帧。")) }
+        guard (1...CursorClip.maximumFrames).contains(count) else { throw ThemeError.invalid(L("动画需要 1–\(CursorClip.maximumFrames) 帧。")) }
         var frames: [Data] = [], durations: [Double] = []
         var pixels = 0
         for i in 0..<count {
@@ -169,7 +195,9 @@ public enum AnimationImport {
         }
         let total = durations.reduce(0, +)
         guard total.isFinite else { throw ThemeError.invalid(L("ANI 时序无效。")) }
-        let count = min(240, max(frames.count, total >= 8 ? 240 : Int(ceil(total * 30))))
+        // Keep the previous sampling density for short, sparsely keyed
+        // assets. Preserve additional source frames when they actually exist.
+        let count = min(CursorClip.maximumFrames, max(frames.count, total >= 8 ? 240 : Int(ceil(total * 30))))
         var result = template
         var index = 0, accumulated = durations[0]
         // Select the capped timeline before image decoding. Large ANI sources

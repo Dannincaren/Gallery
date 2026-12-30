@@ -34,11 +34,15 @@ struct ThemeArchive: Codable {
     struct Variant: Codable { var id: String; var name: String; var clip: Clip }
     struct Clip: Codable {
         var frames: [String]
+        var originalFrames: [String]?
+        var frameNumbers: [FrameNumber]?
+        var lastAssignedFrameNumber: Int?
         var frameDuration: Double
         var width: Double
         var height: Double
         var hotX: Double
         var hotY: Double
+        var loopOverride: Bool?
     }
     init(_ theme: GalleryTheme) {
         name = theme.name; author = theme.author; idleDelay = theme.idleDelay; pointerScale = theme.pointerScale; appearance = theme.appearance
@@ -47,13 +51,13 @@ struct ThemeArchive: Codable {
         var frameKeys: [Data: String] = [:]
         func imageKey(_ data: Data) -> String {
             if let cached = frameKeys[data] { return cached }
-            let key = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let key = SHA256.hash(data: data).galleryHex
             frameKeys[data] = key; pool[key] = data
             return key
         }
         func archive(_ clip: CursorClip) -> Clip {
             let keys = clip.frames.map(imageKey)
-            return Clip(frames: keys, frameDuration: clip.frameDuration, width: clip.width, height: clip.height, hotX: clip.hotX, hotY: clip.hotY)
+            return Clip(frames: keys, originalFrames: clip.originalFrames?.map(imageKey), frameNumbers: clip.frameNumbers, lastAssignedFrameNumber: clip.lastAssignedFrameNumber, frameDuration: clip.frameDuration, width: clip.width, height: clip.height, hotX: clip.hotX, hotY: clip.hotY, loopOverride: clip.loopOverride)
         }
         func archiveRole(_ role: CursorRole) -> Role {
             let clips = role.clips.mapValues(archive)
@@ -71,13 +75,20 @@ struct ThemeArchive: Codable {
     }
     func theme() throws -> GalleryTheme {
         guard formatVersion == 2, images.count <= 12000, roles.count <= 80 else { throw ThemeError.invalid(L("主题资源数量无效。")) }
-        func restore(_ clip: Clip) throws -> CursorClip {
-            guard clip.frames.count <= 240 else { throw ThemeError.invalid(L("动画帧过多。")) }
-            let frames = try clip.frames.map { key -> Data in
+        func resolve(_ keys: [String]) throws -> [Data] {
+            guard keys.count <= CursorClip.maximumFrames else { throw ThemeError.invalid(L("动画帧过多。")) }
+            return try keys.map { key in
                 guard let bytes = images[key] else { throw ThemeError.invalid(L("主题缺少帧图像。")) }
                 return bytes
             }
-            return CursorClip(frames: frames, frameDuration: clip.frameDuration, width: clip.width, height: clip.height, hotX: clip.hotX, hotY: clip.hotY)
+        }
+        func restore(_ clip: Clip) throws -> CursorClip {
+            var result = CursorClip(frames: try resolve(clip.frames), frameDuration: clip.frameDuration, width: clip.width,
+                                    height: clip.height, hotX: clip.hotX, hotY: clip.hotY, loopOverride: clip.loopOverride)
+            result.originalFrames = try clip.originalFrames.map(resolve)
+            result.frameNumbers = clip.frameNumbers
+            result.lastAssignedFrameNumber = clip.lastAssignedFrameNumber
+            return result
         }
         func restoreRole(_ role: Role) throws -> CursorRole {
             guard role.clips.count <= Motion.allCases.count, role.clips.keys.allSatisfy({ Motion(rawValue: $0) != nil }),

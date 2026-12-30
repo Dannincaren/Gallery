@@ -55,10 +55,8 @@ final class SystemCursorRenderer {
         let images: CursorAnimationImages
         let bytes: Int
     }
-    private struct NormalKey: Hashable {
-        let data: [Data], width: Double, height: Double, hotX: Double, hotY: Double, count: Int, duration: Double
-    }
     private var nativeNormals: [String: GLCursorResource] = [:]
+    private var nativeResting = Set<String>()
     private var nativeAliases: [String: [String]] = [:]
     private var nativeIDGroups: [String: [String]] = [:]
     private var independentNativeRoles = false
@@ -73,12 +71,12 @@ final class SystemCursorRenderer {
     }
     private let frameQueue = DispatchQueue(label: "Gallery.interaction-prepare", qos: .userInitiated)
     private var warmupRevision = 0
-    private var warmupSignature: [Focus] = []
+    private var warmupSignature: (cursors: PreparedCursors, role: String, scale: Double, rasterScale: Int)?
     private var playbackWarmupRevision = 0
     private var playbackWarmupJobs: [RasterKey: DispatchWorkItem] = [:]
     private var nativeFrameOrder: [RasterKey] = []
     private var guardedRaster: RasterKey?
-    private var preferredRasters = Set<RasterKey>()
+    private var preferredImages = Set<ObjectIdentifier>()
     private var frameBudget = CursorFrameCacheBudget(uniqueFrames: 0, bytesPerFrame: 0)
     private struct Focus: Hashable {
         let role: String, motion: Motion, geometry: CursorRasterGeometry
@@ -117,6 +115,9 @@ final class SystemCursorRenderer {
     private var submittedSeeds: [Int32: Key] = [:]
     private var seedOrder: [Int32] = []
     private var lastKey: Key?
+    private var registeredStill: Key?
+    var fastClickFeedback = false
+    private var clickStarts: [String: (motion: Motion, started: Double, lead: Double)] = [:]
     private var backgroundOwned = false
     private var shellOverride = false
     private var smoothEdges = true
@@ -132,6 +133,7 @@ final class SystemCursorRenderer {
     #if GALLERY_RUNTIME_CHECKS
     private(set) var testMainFrameBuilds = 0
     private(set) var testBackgroundFrameBuilds = 0
+    var testWarmupRevision: Int { warmupRevision }
     var testPendingPlaybackBuilds: Int { playbackWarmupJobs.count }
     var testDelayedSeed = false
     var testUnselectedLoops = false
@@ -141,7 +143,7 @@ final class SystemCursorRenderer {
     var testNativeLoopIdentifiers: [String] { nativeLoops.values.map(\.identifier) }
     func testPresentNativeLoop(_ prepared: PreparedClip, role: String, motion: Motion, scale: Double = 1, started: Double, now: Double) -> Bool {
         precondition(testUnselectedLoops)
-        guard NativeLoopWindow.eligible(count: prepared.frames.count, motion: motion, resize: CursorCatalog.isResize(role), expanded: expandedNativePlayback,
+        guard prepared.clip.loops(in: motion), NativeLoopWindow.eligible(count: prepared.frames.count, motion: motion, resize: CursorCatalog.isResize(role), expanded: expandedNativePlayback,
                                       visibleChanges: prepared.schedule.visibleChanges),
               prepared.uniqueImages.count > 1 else { return false }
         return presentLoop(prepared, role: role, motion: motion, geometry: CursorRasterGeometry(prepared.clip, scale: scale), started: started, now: now)
@@ -233,20 +235,18 @@ final class SystemCursorRenderer {
         guard submissionRevision == revision, let key = lastKey else { return false }
         remember(seed: seed, key: key); pendingImage = nil; nativeSyncPending = false; return true
     }
-    func configureNativeNormals(_ dictionaries: [String: [String: Any]], visualClips: [String: CursorClip] = [:], smoothEdges: Bool = true,
+    func configureNativeNormals(_ dictionaries: [String: [String: Any]], nativeResting: Set<String> = [], visualClips: [String: CursorClip] = [:], smoothEdges: Bool = true,
                                 independentRoles: Bool = false) {
-        warmupRevision += 1; warmupSignature = []
+        warmupRevision += 1; warmupSignature = nil
         cancelPlaybackWarmup()
+        self.nativeResting = nativeResting
         independentNativeRoles = independentRoles
         self.smoothEdges = smoothEdges
         restoreNativeNormals(); clearNativeLoops(); nativeNormals.removeAll(); nativeAliases.removeAll(); nativeIDGroups.removeAll()
-        var prepared: [NormalKey: GLCursorResource] = [:]
-        var equivalent: [NormalKey: [String]] = [:]
+        var prepared: [CursorResourceKey: GLCursorResource] = [:]
+        var equivalent: [CursorResourceKey: [String]] = [:]
         for (id, dictionary) in dictionaries {
-            guard let data = dictionary["Representations"] as? [Data] else { continue }
-            func number(_ key: String) -> Double { (dictionary[key] as? NSNumber)?.doubleValue ?? 0 }
-            let key = NormalKey(data: data, width: number("PointsWide"), height: number("PointsHigh"),
-                hotX: number("HotSpotX"), hotY: number("HotSpotY"), count: Int(number("FrameCount")), duration: number("FrameDuration"))
+            guard let key = CursorResourceKey(dictionary) else { continue }
             if prepared[key] == nil { prepared[key] = GLCursorBridge.prepareCursor(dictionary) }
             nativeNormals[id] = prepared[key]
             // Finder may reselect a drag-copy entry while the matcher keeps
@@ -256,7 +256,7 @@ final class SystemCursorRenderer {
             if nativeNormals[id] != nil {
                 let source = visualClips[id]
                 let count = source?.frames.count ?? key.count
-                let visualKey = NormalKey(data: source?.frames ?? key.data, width: source?.width ?? key.width, height: source?.height ?? key.height,
+                let visualKey = CursorResourceKey(data: source?.frames ?? key.data, width: source?.width ?? key.width, height: source?.height ?? key.height,
                     hotX: source?.hotX ?? key.hotX, hotY: source?.hotY ?? key.hotY, count: count,
                     duration: count == 1 ? 0 : source?.frameDuration ?? key.duration)
                 equivalent[visualKey, default: []].append(id)
@@ -282,9 +282,15 @@ final class SystemCursorRenderer {
         let images = prepared.uniqueImages
         frameBudget = CursorFrameCacheBudget(uniqueFrames: images.count,
             bytesPerFrame: key.geometry.rasterBytes(maximumScale: maximumRasterScale))
-        preferredRasters = frameBudget.retainsActiveClip ? Set(images.map {
-            rasterKey(image: $0, geometry: key.geometry, duration: prepared.clip.frameDuration)
-        }) : []
+        // Reuse the prepared set via copy-on-write. Check the shared parts
+        // of the raster key at eviction, not on every press and release.
+        preferredImages = frameBudget.retainsActiveClip ? images : []
+    }
+    private func preferred(_ raster: RasterKey) -> Bool {
+        guard let focus else { return false }
+        return raster.geometry == focus.geometry && raster.duration == focus.duration &&
+            raster.rasterScale == focus.rasterScale && raster.smooth == focus.smooth &&
+            preferredImages.contains(raster.image)
     }
     private func nativeFrame(_ prepared: PreparedClip, index: Int, key: Key, geometry: CursorClip) -> NativeFrame? {
         let raster = rasterKey(image: key.image, geometry: key.geometry, duration: geometry.frameDuration)
@@ -293,7 +299,10 @@ final class SystemCursorRenderer {
             if frame.origins[origin] == nil || index < frame.origins[origin]! {
                 nativeFrames[raster]?.origins[origin] = index; recoveryCache = nil
             }
-            nativeFrameOrder.removeAll { $0 == raster }; nativeFrameOrder.append(raster)
+            if nativeFrameOrder.last != raster, let position = nativeFrameOrder.lastIndex(of: raster) {
+                nativeFrameOrder.remove(at: position)
+                nativeFrameOrder.append(raster)
+            }
             return frame
         }
         #if GALLERY_RUNTIME_CHECKS
@@ -325,10 +334,10 @@ final class SystemCursorRenderer {
         if let frame = nativeFrames[raster] { return frame }
         let bytes = built.bytes
         while nativeFrames.count >= frameBudget.count || (nativeFrameBytes + bytes > frameBudget.bytes && !nativeFrames.isEmpty) {
-            guard let oldest = nativeFrameOrder.first(where: { $0 != guardedRaster && !preferredRasters.contains($0) })
-                    ?? nativeFrameOrder.first(where: { $0 != guardedRaster }),
-                  let frame = nativeFrames.removeValue(forKey: oldest) else { break }
-            nativeFrameOrder.removeAll { $0 == oldest }; nativeFrameBytes -= frame.bytes
+            guard let position = nativeFrameOrder.firstIndex(where: { $0 != guardedRaster && !preferred($0) })
+                    ?? nativeFrameOrder.firstIndex(where: { $0 != guardedRaster }),
+                  let frame = nativeFrames.removeValue(forKey: nativeFrameOrder[position]) else { break }
+            nativeFrameOrder.remove(at: position); nativeFrameBytes -= frame.bytes
             clearSlots([frame.identifier]); freeFrameSlots.append(frame.slot)
         }
         let slot: Int
@@ -356,19 +365,22 @@ final class SystemCursorRenderer {
             _ = nativeFrame(prepared, index: index, key: key, geometry: geometry)
         }
     }
-    func warmInteractions(_ clips: [(Motion, PreparedClip)], role: String, scale: Double) {
-        let signature = clips.map { motion, clip in
-            loopFocus(clip, role: role, motion: motion, grid: CursorRasterGeometry(clip.clip, scale: scale))
-        }
-        guard signature != warmupSignature else { return }
-        warmupSignature = signature; warmupRevision += 1
+    func warmInteractions(_ cursors: PreparedCursors, role: String, scale: Double) {
+        // The prepared clips are immutable for one session. Check identity
+        // before allocating arrays or recomputing geometry on every frame.
+        if let last = warmupSignature, last.cursors === cursors, last.role == role,
+           last.scale == scale, last.rasterScale == maximumRasterScale { return }
+        warmupSignature = (cursors, role, scale, maximumRasterScale)
+        warmupRevision += 1
         let revision = warmupRevision
+        let clips = [Motion.press, .release].compactMap { motion in
+            cursors.clip(role: role, motion: motion).map { (motion, $0, CursorRasterGeometry($0.clip, scale: scale)) }
+        }
         var jobs: [(Motion, PreparedClip, Int)] = [], rasters = Set<RasterKey>(), cost = 0
         // Interleave motions so the beginning of release is not queued behind
         // an entire long press clip. Identical frames share immutable resources.
         for index in 0..<(clips.map { $0.1.frames.count }.max() ?? 0) {
-            for (motion, clip) in clips where index < clip.frames.count {
-                let grid = CursorRasterGeometry(clip.clip, scale: scale)
+            for (motion, clip, grid) in clips where index < clip.frames.count {
                 let key = rasterKey(image: ObjectIdentifier(clip.frames[index].image), geometry: grid, duration: clip.clip.frameDuration)
                 guard nativeFrames[key] == nil, rasters.insert(key).inserted else { continue }
                 let bytes = grid.rasterBytes(maximumScale: maximumRasterScale)
@@ -379,7 +391,8 @@ final class SystemCursorRenderer {
         warmNext(jobs, offset: 0, role: role, scale: scale, revision: revision)
     }
     func cancelInteractionWarmup() {
-        warmupRevision += 1; warmupSignature = []
+        guard warmupSignature != nil else { return }
+        warmupRevision += 1; warmupSignature = nil
     }
     private func cancelPlaybackWarmup() {
         playbackWarmupRevision += 1
@@ -387,7 +400,7 @@ final class SystemCursorRenderer {
         playbackWarmupJobs.removeAll()
     }
     private func warmPlayback(_ prepared: PreparedClip, index: Int, key: Key, geometry: CursorClip) {
-        guard key.motion.loops, prepared.frames.count > NativeLoopWindow.limit else { return }
+        guard prepared.clip.loops(in: key.motion), prepared.frames.count > NativeLoopWindow.limit else { return }
         // Large idle clips cannot fit a whole cycle in the raster budget.
         // Prepare just the next three visible changes off the main thread;
         // repeated source frames do not create jobs or extra timer wakeups.
@@ -442,6 +455,7 @@ final class SystemCursorRenderer {
         }
     }
     private func restoreNativeNormals() {
+        guard !guardedIDs.isEmpty || guardedKey != nil || activeLoop != nil || nativeSyncPending else { return }
         let groups = Dictionary(grouping: guardedIDs.filter { nativeNormals[$0] != nil }, by: { ObjectIdentifier(nativeNormals[$0]!) })
         if publishesNativeLoops {
             for ids in groups.values { _ = GLCursorBridge.storePreparedCursor(nativeNormals[ids[0]]!, identifiers: ids, globally: true) }
@@ -454,11 +468,11 @@ final class SystemCursorRenderer {
         let synchronized = key.motion != .normal || (prepared.frames.count > 1 && !CursorCatalog.isResize(key.role))
         guard enabled, synchronized else { if !guardedIDs.isEmpty { restoreNativeNormals() }; return false }
         guard !publishesNativeLoops || GLCursorBridge.cursorVisibility() != 0 else { return false }
-        let ids = guardedIdentifiers(for: key.role)
-        guard !ids.isEmpty else { return false }
+        let temporary = nativeResting.contains(key.role)
+        let ids = temporary ? [] : guardedIdentifiers(for: key.role)
+        guard temporary || !ids.isEmpty else { return false }
         if guardedKey == key && activeLoop == nil && (owns(seed: GLCursorBridge.cursorSeed()) || nativeSyncPending) { return true }
         focusFrames(prepared, key: key)
-        warmPlayback(prepared, index: index, key: key, geometry: geometry)
         guard let frame = nativeFrame(prepared, index: index, key: key, geometry: geometry) else { return false }
         if publishesNativeLoops && !backgroundOwned {
             guard GLCursorBridge.setBackgroundCursorUpdates(true) == 0 else { return false }
@@ -477,7 +491,7 @@ final class SystemCursorRenderer {
         #endif
         if guardedIDs != ids { restoreNativeNormals() }
         guardedIDs = ids
-        if publishesNativeLoops {
+        if publishesNativeLoops && !temporary {
             guard GLCursorBridge.storePreparedCursor(frame.resource, identifiers: ids, globally: true) == 0 else {
                 restoreNativeNormals(); return false
             }
@@ -485,6 +499,7 @@ final class SystemCursorRenderer {
         activeLoop = nil; nativeAnimationImages = nil
         guardedKey = key; guardedRaster = rasterKey(image: key.image, geometry: key.geometry, duration: geometry.frameDuration)
         nativeGuardFingerprints = frame.fingerprints
+        warmPlayback(prepared, index: index, key: key, geometry: geometry)
         nativeSyncPending = true
         submissionRevision += 1; pendingImage = nil; lastKey = key; submissions += 1
         #if GALLERY_RUNTIME_CHECKS
@@ -643,6 +658,23 @@ final class SystemCursorRenderer {
         _ = GLCursorBridge.storePreparedCursor(emptySlot, identifiers: identifiers, globally: false)
     }
     func cancelPending() { pendingImage = nil; nativeSyncPending = false }
+    // Only advance an opening that is already on screen, including a static
+    // cursor displayed by the foreground app. Keep the decision for the whole
+    // phase so confirmation and role re-entry cannot rewind the animation.
+    private func feedbackLead(_ prepared: PreparedClip, role: String, motion: Motion,
+                              grid: CursorRasterGeometry, started: Double, now: Double) -> Double {
+        guard prepared.feedbackIndex > 0 else { return 0 }
+        if let clock = clickStarts[role], clock.motion == motion, clock.started == started { return clock.lead }
+        var lead = 0.0
+        if fastClickFeedback, let previous = lastKey ?? registeredStill, previous.role == role, previous.motion != motion,
+           previous.geometry == grid, previous.rasterScale == maximumRasterScale,
+           previous.image == ObjectIdentifier(prepared.frames[0].image) {
+            let firstChange = Double(prepared.feedbackIndex) * prepared.clip.frameDuration
+            lead = max(0, firstChange - max(0, now - started))
+        }
+        clickStarts[role] = (motion, started, lead)
+        return lead
+    }
     func present(_ prepared: PreparedClip, role: String, motion: Motion, scale: Double,
                  started: Double, now: Double, staticOnly: Bool = false, synchronizeRegistration: Bool = false, shell: Bool = false) {
         if shellOverride != shell {
@@ -651,15 +683,16 @@ final class SystemCursorRenderer {
         }
         let clip = prepared.clip
         let grid = CursorRasterGeometry(clip, scale: scale)
-        let mayLoop = !staticOnly && !shell && synchronizeRegistration && prepared.uniqueImages.count > 1
+        let looping = clip.loops(in: motion)
+        let mayLoop = looping && !nativeResting.contains(role) && !staticOnly && !shell && synchronizeRegistration && prepared.uniqueImages.count > 1
             && NativeLoopWindow.eligible(count: prepared.frames.count, motion: motion, resize: CursorCatalog.isResize(role), expanded: expandedNativePlayback,
                                          visibleChanges: prepared.schedule.visibleChanges)
         if mayLoop {
             if presentLoop(prepared, role: role, motion: motion, geometry: grid, started: started, now: now) { return }
         } else { plannedLoop = nil }
 
-        var displayStart = started
-        if motion == .release && !staticOnly {
+        let lead = staticOnly ? 0 : feedbackLead(prepared, role: role, motion: motion, grid: grid, started: started, now: now)
+        if motion == .release && !staticOnly && !looping {
             if releaseClock?.role != role || releaseClock?.started != started || releaseClock?.geometry != grid {
                 releaseClock = ReleaseClock(role: role, geometry: grid, started: started, duration: clip.frameDuration, count: clip.frames.count)
             }
@@ -667,16 +700,19 @@ final class SystemCursorRenderer {
                let index = prepared.frames.firstIndex(where: { ObjectIdentifier($0.image) == visible.image }) {
                 adoptReleaseFrame(index, role: role, started: started, now: now, clip: clip)
             }
-            displayStart -= releaseClock?.offset ?? 0
         } else { releaseClock = nil }
-        let step = max(motion == .release ? (releaseClock?.index ?? 0) : 0, max(0, Int((now - displayStart) / clip.frameDuration)))
-        let index = staticOnly ? 0 : (motion.loops ? step % prepared.frames.count : min(step, prepared.frames.count - 1))
+        // Recovery offsets and the opening lead both refer to the event clock.
+        // The physical press, hold and release deadlines remain unchanged.
+        let displayStart = started - max(lead, releaseClock?.offset ?? 0)
+        let elapsed = max(0, now - displayStart) + (lead > 0 ? 0.0000001 : 0)
+        let step = max(releaseClock?.index ?? 0, Int(elapsed / clip.frameDuration))
+        let index = staticOnly ? 0 : (looping ? step % prepared.frames.count : min(step, prepared.frames.count - 1))
         if motion == .release {
             let advanced = max(releaseClock?.index ?? 0, index)
             releaseClock?.index = advanced
         }
-        nextFrameDeadline = staticOnly ? nil : prepared.schedule.nextChange(after: step, looping: motion.loops).map {
-            let cadence = displayStart + (floor(max(0, now - displayStart) * 60) + 1) / 60
+        nextFrameDeadline = staticOnly ? nil : prepared.schedule.nextChange(after: step, looping: looping).map {
+            let cadence = displayStart + (floor(elapsed * 60) + 1) / 60
             return max(now + 0.001, max(cadence, displayStart + Double($0) * clip.frameDuration))
         }
         if let planned = plannedLoop, planned.started == started {
@@ -743,32 +779,48 @@ final class SystemCursorRenderer {
         }
         return image.representations.isEmpty ? NSImage(cgImage: source, size: size) : image
     }
-    func passThrough(frame: Data? = nil, size: CGSize = .zero) {
+    func passThrough(_ prepared: PreparedClip, role: String, scale: Double) {
+        passThrough()
+        let grid = CursorRasterGeometry(prepared.clip, scale: scale)
+        displayedFrame = prepared.frames[0].data
+        size = CGSize(width: grid.width, height: grid.height)
+        if prepared.frames.count == 1 {
+            registeredStill = Key(role: role, motion: .normal, image: ObjectIdentifier(prepared.frames[0].image),
+                                  geometry: grid, rasterScale: maximumRasterScale)
+        }
+    }
+    func passThrough() {
         cancelPlaybackWarmup()
         if shellOverride {
             if publishesNativeLoops { GLCursorBridge.setDockCursorOverride(false) }
             shellOverride = false
         }
+        // Interaction-only roles use connection-local frame slots. Return
+        // to the existing OS identifier only while our own frame is visible.
+        if let key = lastKey, nativeResting.contains(key.role), backgroundOwned, publishesNativeLoops,
+           owns(seed: GLCursorBridge.cursorSeed()) || nativeSyncPending || pendingImage != nil {
+            _ = GLCursorBridge.selectCursorIdentifier(key.role)
+        }
         restoreNativeNormals()
         if backgroundOwned { _ = GLCursorBridge.setBackgroundCursorUpdates(false); backgroundOwned = false }
         plannedLoop = nil
-        lastKey = nil; pendingImage = nil; nextFrameDeadline = nil; displayedFrame = frame; self.size = size
+        lastKey = nil; registeredStill = nil; pendingImage = nil; nextFrameDeadline = nil; displayedFrame = nil; size = .zero
         releaseClock = nil
     }
     func stop(restoring original: [String: Any]?) {
-        warmupRevision += 1; warmupSignature = []
+        warmupRevision += 1; warmupSignature = nil
         if backgroundOwned, let original, let clip = try? CursorImages.fromCape(original),
            let data = clip.frames.first, let image = try? CursorImages.bitmap(data) {
             let cursor = NSCursor(image: NSImage(cgImage: image, size: NSSize(width: clip.width, height: clip.height)),
                                   hotSpot: NSPoint(x: clip.hotX, y: clip.hotY))
             _ = GLCursorBridge.present(cursor)
         }
-        passThrough(); cache.removeAll(); fingerprints.removeAll(); order.removeAll(); submittedSeeds.removeAll(); seedOrder.removeAll()
+        passThrough(); nativeResting.removeAll(); cache.removeAll(); fingerprints.removeAll(); order.removeAll(); submittedSeeds.removeAll(); seedOrder.removeAll()
         clearSlots((0..<nextFrameSlot).map { "io.github.rp0902.gallery.frame.\($0)" })
         clearNativeLoops()
         nativeFrames.removeAll(); nativeFrameOrder.removeAll(); nativeNormals.removeAll(); nativeAliases.removeAll(); nativeIDGroups.removeAll()
-        preferredRasters.removeAll(); focus = nil; frameBudget = CursorFrameCacheBudget(uniqueFrames: 0, bytesPerFrame: 0)
+        preferredImages.removeAll(); focus = nil; frameBudget = CursorFrameCacheBudget(uniqueFrames: 0, bytesPerFrame: 0)
         nativeFrameBytes = 0; nextFrameSlot = 0; freeFrameSlots.removeAll()
-        recoveryCache = nil
+        recoveryCache = nil; clickStarts.removeAll()
     }
 }

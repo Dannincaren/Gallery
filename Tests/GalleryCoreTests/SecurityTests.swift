@@ -47,6 +47,8 @@ final class SecurityTests {
         let link = root.appendingPathComponent("linked.cur")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: original)
         expectThrows(try AnimationImport.read(link))
+        expectThrows(try WindowsThemeImport.candidates(link))
+        expectThrows(try ThemeFiles.libraryData(at: link))
         let fifo = root.appendingPathComponent("pipe.gallery"); expectEqual(mkfifo(fifo.path, 0o600), 0)
         expectThrows(try ThemeFiles.load(fifo))
         let large = root.appendingPathComponent("large.gallery")
@@ -63,7 +65,7 @@ final class SecurityTests {
         let chunks = Data("anih".utf8) + number(header.count) + header + Data("LIST".utf8) + number(list.count) + list
         let ani = Data("RIFF".utf8) + number(chunks.count + 4) + Data("ACON".utf8) + chunks
         let decoded = try AnimationImport.read(ani, extension: "ani")
-        expectEqual(decoded.frames.count, 240); expectEqual(Set(decoded.frames).count, 1)
+        expectEqual(decoded.frames.count, CursorClip.maximumFrames); expectEqual(Set(decoded.frames).count, 1)
         expectEqual(abs(decoded.duration - 50) < 0.000001, true)
     }
 }

@@ -28,6 +28,9 @@ final class AppPreferences: ObservableObject {
     @Published var shakeToLocate: Bool {
         didSet { defaults.set(shakeToLocate, forKey: "shakeToLocate") }
     }
+    @Published var fastClickFeedback: Bool {
+        didSet { defaults.set(fastClickFeedback, forKey: "fastClickFeedback") }
+    }
     @Published private(set) var launchAtLogin = false
     @Published private(set) var needsApproval = false
     @Published private(set) var dockIconHidden = false
@@ -41,6 +44,7 @@ final class AppPreferences: ObservableObject {
         applyAtLaunch = defaults.bool(forKey: "applyAtLaunch")
         hideDockIconWhileRunning = defaults.bool(forKey: "hideDockIconWhileRunning")
         shakeToLocate = defaults.bool(forKey: "shakeToLocate")
+        fastClickFeedback = defaults.bool(forKey: "fastClickFeedback")
         refreshLoginStatus()
     }
     func setInterfaceLanguage(_ language: InterfaceLanguage) {

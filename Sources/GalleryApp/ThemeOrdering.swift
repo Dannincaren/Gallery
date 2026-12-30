@@ -32,7 +32,7 @@ private struct ThemeOrderPreview: View {
     let theme: LibraryTheme
     var body: some View {
         HStack(spacing: 8) {
-            if let data = theme.cover, let image = EditorImageCache.image(data) {
+            if let data = theme.displayCover, let image = EditorImageCache.image(data) {
                 Image(nsImage: image).resizable().scaledToFit().frame(width: 28, height: 28)
             }
             Text(theme.name.count > 6 ? String(theme.name.prefix(6)) + "…" : theme.name)

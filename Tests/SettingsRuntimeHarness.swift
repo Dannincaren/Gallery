@@ -80,33 +80,29 @@ struct SettingsRuntimeHarness {
                 print("PASS role normal/press playback \(role.id)")
             }
             let text = "com.apple.coregraphics.IBeam"
-            _ = GLCursorBridge.selectCursorIdentifier(text); engine.testIdentify([text])
-            // Registration changes the visible seed. Exercise the production
-            // recognizer here; suspending it would intentionally block drawing
-            // until another synthetic testIdentify call supplies that seed.
+            _ = engine.stop(); try verify(!engine.hasRecovery, "恢复记录未清理")
+            var resized = theme
+            resized.pointerScale = 1.3
+            resized.updateRoleSettings(for: "com.apple.cursor.19") { $0.scale = 0.8 }
+            resized.updateRoleSettings(for: text) { $0.scale = 0.9 }
+            engine.start(resized); try verify(engine.enabled, engine.error ?? "调整大小后启动失败")
             engine.testRecognitionSuspended = false
-            engine.setRoleScale(1.1, for: text); pump(0.3)
-            let resized = GLCursorBridge.readCursor(text)!
-            let expected = theme.roles.first { $0.id == text }!.clip(.normal)!.scaled(by: 1.9 * 1.1)
-            try verify((resized["PointsWide"] as! NSNumber).doubleValue == expected.width.rounded(), "独立大小未更新对齐后的注册资源")
+            _ = GLCursorBridge.selectCursorIdentifier(text); engine.testIdentify([text])
+            let expected = resized.roles.first { $0.id == text }!.clip(.normal)!.scaled(by: 1.3 * 0.9)
+            try verify((GLCursorBridge.readCursor(text)?["PointsWide"] as? NSNumber)?.doubleValue == expected.width.rounded(),
+                       "重新启用后整体和独立大小未生效")
+            try verify(visiblePlayback(engine, role: text), "重新启用后文字常态不可见")
             engine.testPhysicalDown = true; engine.injectObserved(.leftMouseDown); pump(0.04)
             try verify(imageMatches(engine, role: text), "改变大小后文字按下图像未显示")
             engine.testPhysicalDown = false; engine.injectObserved(.leftMouseUp); pump(1.5)
-            engine.setScale(1.3); engine.setRoleScale(0.8, for: "com.apple.cursor.19"); engine.setRoleScale(0.9, for: text)
-            let until = Date().addingTimeInterval(3)
-            while ((GLCursorBridge.readCursor(text)?["PointsWide"] as? NSNumber)?.doubleValue ?? 0) != (32 * 1.3 * 0.9).rounded() && Date() < until { pump(0.02) }
-            engine.testIdentify([text]); pump(0.04)
-            try verify((GLCursorBridge.readCursor(text)!["PointsWide"] as! NSNumber).doubleValue == (32 * 1.3 * 0.9).rounded(),
-                       "连续全局/独立大小更新丢失待注册角色")
-            try verify(visiblePlayback(engine, role: text), "连续更改大小后文字常态不可见")
             _ = engine.stop(); try verify(!engine.hasRecovery, "恢复记录未清理")
-            engine.start(theme); try verify(engine.enabled, engine.error ?? "小尺寸主题启动失败")
-            engine.setScale(0.25); engine.setRoleScale(0.25, for: text)
-            let smallDeadline = Date().addingTimeInterval(3)
-            while ((GLCursorBridge.readCursor(text)?["PointsWide"] as? NSNumber)?.doubleValue ?? 0) != 2 && Date() < smallDeadline { pump(0.02) }
+            var small = theme
+            small.pointerScale = 0.25
+            small.updateRoleSettings(for: text) { $0.scale = 0.25 }
+            engine.start(small); try verify(engine.enabled, engine.error ?? "小尺寸主题启动失败")
             try verify((GLCursorBridge.readCursor(text)?["PointsWide"] as? NSNumber)?.doubleValue == 2, "25% 整体与角色组合大小未生效")
             _ = engine.stop(); try verify(!engine.hasRecovery, "小尺寸检查未恢复")
-            print("PASS live role resize and 25% bounds retain native text animation path")
+            print("PASS sizes applied at activation including 25% bounds and native text animation")
 
             var other = theme; other.name = "Editable theme B"
             let rows = [LibraryTheme(theme: theme), LibraryTheme(theme: other)]
@@ -115,13 +111,27 @@ struct SettingsRuntimeHarness {
             let store = GalleryStore(rootURL: root, runtime: engine); store.saveNow(wait: true); store.applyCurrentTheme()
             try verify(engine.enabled && store.editingActiveTheme, "启用主题未被锁定")
             let active = store.theme; store.selectedMotion = .normal
-            store.edit { $0.hotX = 1 }; store.setDefaultIdleDelay(29); store.setUsesNative(true)
+            store.setThemeScale(1.3); store.setRoleScale(1.1, for: text)
+            try verify(!store.canEditSize && store.theme == active && engine.testRoleScale(text) == 0.75, "使用中的大小未锁定")
+            store.edit { $0.hotX = 1 }; store.setDefaultIdleDelay(29)
+            let added = try store.addVariant(active.roles[0].clip(.normal)!, name: "Blocked", for: .normal)
+            try verify(!added, "启用时允许添加版本")
             try verify(store.theme == active, "正在使用的主题仍可修改动画")
             store.selectTheme(rows[1].id); try waitFor(store)
             try verify(engine.enabled && !store.editingActiveTheme, "未使用的主题被锁定")
             store.selectedMotion = .normal; store.edit { $0.hotX = 1 }
             try verify(store.clip?.hotX == 1, "未使用主题的编辑被拒绝")
-            try verify(store.duplicateFrame(at: 0) != nil, "未使用主题无法复制帧")
+            try verify(store.editFrames(.duplicate, at: 0) != nil, "未使用主题无法复制帧")
+            store.discardFrameChanges()
+            let browsing = store.theme
+            store.setDefaultIdleDelay(browsing.idleDelay == 29 ? 30 : 29)
+            store.setAppearance(CursorAppearance(smoothEdges: !browsing.appearance.smoothEdges))
+            store.setIdleEnabled(!browsing.idleEnabled); store.setClickEnabled(!browsing.clickEnabled)
+            try verify(!store.canEditThemeDefaults && store.theme == browsing, "浏览其他主题解锁了运行中的设置")
+            store.setThemeScale(1.25); store.setRoleScale(1.3)
+            try verify(store.canEditSize && store.theme.pointerScale == 1.25 && store.theme.roles[0].scale == 1.3, "未启用的主题无法独立调节大小")
+            try verify(engine.testRoleScale(active.roles[0].id) == active.roles[0].scale, "编辑其他主题改变了运行时大小")
+            _ = engine.stop(); try verify(!engine.hasRecovery && store.canEditThemeDefaults, "停用后设置未解锁或恢复失败")
             var libraryUpdates = 0
             let observation = store.$library.dropFirst().sink { _ in libraryUpdates += 1 }
             let began = Date()
@@ -136,9 +146,7 @@ struct SettingsRuntimeHarness {
             let saved = try ThemeFiles.load(root.appendingPathComponent("Themes/" + rows[1].id + ".gallery"))
             try verify(saved.idleDelay == 29 && saved.roles[0].scale == 1.3 && saved.appearance.shadow, "滑块或外观未保存")
             try verify(try ThemeFiles.load(root.appendingPathComponent("Themes/" + rows[0].id + ".gallery")) == active, "编辑其他主题修改了启用主题")
-            try verify(engine.testRoleScale(active.roles[0].id) == active.roles[0].scale, "编辑其他主题改变了运行时大小")
-            _ = engine.stop(); try verify(!engine.hasRecovery, "最后恢复失败")
-            print("PASS active theme locked; other theme editable; size, wait and appearance saved independently")
+            print("PASS settings locked while browsing another theme, role editing independent, defaults saved after stop")
             var staticText = theme
             for index in staticText.roles.indices where CursorCatalog.family(staticText.roles[index].id) == text {
                 if let variant = staticText.roles[index].variants[Motion.normal.rawValue]?.first(where: { $0.clip.frames.count == 1 }) {
@@ -168,6 +176,7 @@ struct SettingsRuntimeHarness {
             if CommandLine.arguments.count > 3 {
                 var looping = try ThemeFiles.load(URL(fileURLWithPath: CommandLine.arguments[3]))
                 looping.idleEnabled = false
+                for role in ["com.apple.coregraphics.Arrow", text] { looping.updateRoleSettings(for: role) { $0.scale = 0.9 } }
                 engine.start(looping); engine.testRecognitionSuspended = true; engine.testPhysicalDown = false
                 for role in ["com.apple.coregraphics.Arrow", text] {
                     let source = looping.roles.first { $0.id == role }!.clip(.normal)!
@@ -185,10 +194,9 @@ struct SettingsRuntimeHarness {
                         try verify(CursorAnimationImages(dictionary: wrong)?.matches(image: snapshot.image, size: snapshot.size, hotSpot: snapshot.hotSpot) == false,
                                    "不同热点被错误确认为当前动画")
                     }
-                    engine.setRoleScale(0.9, for: role); pump(0.25)
-                    try verify(visiblePlayback(engine, role: role), "整段动画调整大小后未显示")
-                    try verify(engine.testFrameDeadline == nil, "调整大小后退回逐帧播放")
-                    print("PASS full native loop, exact identity and role resize \(role)")
+                    let width = source.scaled(by: looping.pointerScale * 0.9).alignedToPixels().width
+                    try verify((registered["PointsWide"] as? NSNumber)?.doubleValue == width, "整段动画未使用预设大小")
+                    print("PASS full native loop, exact identity and preset role size \(role)")
                 }
                 _ = engine.stop(); try verify(!engine.hasRecovery, "整段原生动画检查未恢复")
             }
